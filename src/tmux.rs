@@ -18,9 +18,9 @@ pub enum TmuxEvent {
     ActivePane { window: u32, pane: u32 },
     SessionWindowChanged { window: u32 },
     SessionName(String),
-    /// A line of output from a command sent in control mode
-    /// (between `%begin` and `%end`).
-    ResponseLine(String),
+    /// Raw response lines from a control-mode command (`%begin` .. `%end`/`%error`),
+    /// preserving ANSI escapes and blank lines (needed for `capture-pane -e`).
+    Block { lines: Vec<Vec<u8>>, error: bool },
     Exit(Option<String>),
 }
 
@@ -29,6 +29,7 @@ pub enum TmuxEvent {
 pub struct TmuxParser {
     buffer: Vec<u8>,
     in_block: bool,
+    block_lines: Vec<Vec<u8>>,
 }
 
 impl TmuxParser {
@@ -48,18 +49,24 @@ impl TmuxParser {
             let trimmed = trim_dcs(&line);
             if trimmed.starts_with(b"%begin") {
                 self.in_block = true;
+                self.block_lines.clear();
                 continue;
             }
             if trimmed.starts_with(b"%end") || trimmed.starts_with(b"%error") {
+                let error = trimmed.starts_with(b"%error");
+                let lines = std::mem::take(&mut self.block_lines);
                 self.in_block = false;
+                events.push(TmuxEvent::Block { lines, error });
                 continue;
             }
             if self.in_block {
-                if !trimmed.is_empty() {
-                    events.push(TmuxEvent::ResponseLine(
-                        String::from_utf8_lossy(trimmed).into_owned(),
-                    ));
+                // Preserve raw bytes (including ANSI escapes and blank lines)
+                // inside response blocks, only stripping any trailing ST.
+                let mut raw = line.as_slice();
+                while raw.ends_with(b"\x1b\\") {
+                    raw = &raw[..raw.len() - 2];
                 }
+                self.block_lines.push(raw.to_vec());
                 continue;
             }
             if let Some(event) = parse_line(&line) {
@@ -75,6 +82,8 @@ impl TmuxParser {
 
     pub fn clear(&mut self) {
         self.buffer.clear();
+        self.in_block = false;
+        self.block_lines.clear();
     }
 }
 
@@ -421,11 +430,20 @@ mod tests {
             ]
         );
 
-        // Command output between %begin/%end becomes ResponseLine events.
-        let events = parser.feed(b"%begin 1 2 1\r\n@0 b25d,80x24,0,0,0 1 bash\r\n%end 1 2 1\r\n");
+        // Command output between %begin/%end becomes a Block event, preserving
+        // ANSI escapes and blank lines (needed for capture-pane -e).
+        let events = parser.feed(
+            b"%begin 1 2 1\r\n\x1b[32m@0 b25d,80x24,0,0,0 1 bash\r\n\r\n%end 1 2 1\r\n",
+        );
         assert_eq!(
             events,
-            vec![TmuxEvent::ResponseLine("@0 b25d,80x24,0,0,0 1 bash".into())]
+            vec![TmuxEvent::Block {
+                lines: vec![
+                    b"\x1b[32m@0 b25d,80x24,0,0,0 1 bash".to_vec(),
+                    Vec::new(),
+                ],
+                error: false,
+            }]
         );
     }
 

@@ -3,6 +3,7 @@ mod config;
 mod hotkey;
 mod iterm2;
 mod iterm_profiles;
+mod macos;
 mod shell_integration;
 mod term;
 mod theme;
@@ -13,12 +14,13 @@ use std::path::PathBuf;
 use gpui::prelude::*;
 use gpui::*;
 
-use app::{AppView, CliOptions};
+use app::{AppView, CliOptions, GlobalHotkeyState};
 use config::Config;
 
 actions!(
     gpterm,
     [
+        NewWindow,
         NewTab,
         CloseTab,
         ClosePane,
@@ -39,6 +41,32 @@ actions!(
         Quit,
     ]
 );
+
+/// Open a new gpterm terminal window. When other windows are already open,
+/// cascades the new window slightly down-right so it doesn't completely hide
+/// the existing window.
+pub fn open_terminal_window(cli: CliOptions, cx: &mut App) {
+    let existing = cx.windows().len();
+    let offset = px((existing % 8) as f32 * 24.0);
+    let mut bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
+    bounds.origin.x += offset;
+    bounds.origin.y += offset;
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("gpterm".into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }),
+        ..Default::default()
+    };
+    cx.open_window(options, move |window, cx| {
+        let view = cx.new(|cx| AppView::new(cli, window, cx));
+        view.update(cx, |view, cx| view.start(window, cx));
+        view
+    })
+    .detach_and_log_err(cx);
+}
 
 fn print_help() {
     println!(
@@ -69,7 +97,8 @@ CONFIG:
     ~/.config/gpterm/config.toml
 
 KEY BINDINGS (iTerm2-style defaults):
-    Cmd+T / Cmd+W               New tab / close tab
+    Cmd+N                       New window
+    Cmd+T / Cmd+W               New tab / close pane or tab
     Cmd+Shift+[ / ]             Previous / next tab
     Cmd+1..9                    Select tab
     Cmd+C / Cmd+V               Copy / paste (bracketed paste aware)
@@ -189,7 +218,20 @@ fn main() {
     let app = gpui_platform::application();
     app.run(move |cx| {
         cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &NewWindow, cx| {
+            // Inherit the active window's working directory if available.
+            let cwd = cx
+                .active_window()
+                .and_then(|handle| handle.downcast::<AppView>())
+                .and_then(|handle| handle.read_with(cx, |view, cx| view.active_cwd(cx)).ok())
+                .flatten();
+            open_terminal_window(CliOptions { cwd, ..Default::default() }, cx);
+        });
         app::bind_keys(cx);
+        let initial_hotkey = cli.hotkey.clone().or_else(|| {
+            Config::load().ok().and_then(|c| c.hotkey)
+        });
+        GlobalHotkeyState::init(initial_hotkey.as_deref(), cx);
         cx.set_menus([
             Menu::new("gpterm").items([
                 MenuItem::action("Settings…", OpenSettings),
@@ -197,6 +239,7 @@ fn main() {
                 MenuItem::action("Quit gpterm", Quit),
             ]),
             Menu::new("Shell").items([
+                MenuItem::action("New Window", NewWindow),
                 MenuItem::action("New Tab", NewTab),
                 MenuItem::action("Close Pane", ClosePane),
                 MenuItem::action("Close Tab", CloseTab),
@@ -229,23 +272,7 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("gpterm".into()),
-                appears_transparent: false,
-                traffic_light_position: None,
-            }),
-            ..Default::default()
-        };
-        let cli = cli.clone();
-        cx.open_window(options, move |window, cx| {
-            let view = cx.new(|cx| AppView::new(cli, window, cx));
-            view.update(cx, |view, cx| view.start(window, cx));
-            view
-        })
-        .detach_and_log_err(cx);
+        open_terminal_window(cli.clone(), cx);
         cx.activate(true);
     });
 }

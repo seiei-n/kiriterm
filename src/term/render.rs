@@ -334,15 +334,21 @@ pub fn paint_terminal(
     let highlight_cursor_line = session.highlight_cursor_line;
 
     // Precompute search highlight column ranges per visible row.
+    // `overlay.matches` is sorted in ascending grid order, so binary search
+    // jumps straight to the first match that can overlap the visible viewport.
     let mut search_rows: Vec<Vec<(usize, usize, bool)>> = vec![Vec::new(); rows.len()];
     let search_bg = Hsla { a: 0.35, ..hsla(theme.ansi[3]) };
     let search_current_bg = Hsla { a: 0.75, ..hsla(theme.ansi[3]) };
     if let Some(overlay) = &search {
         let visible_bottom = visible_top + rows.len() as i64;
-        for (idx, m) in overlay.matches.iter().enumerate() {
-            if m.abs_end < visible_top || m.abs_start >= visible_bottom {
-                continue;
+        let start_idx = overlay
+            .matches
+            .partition_point(|m| m.abs_end < visible_top);
+        for (rel_idx, m) in overlay.matches[start_idx..].iter().enumerate() {
+            if m.abs_start >= visible_bottom {
+                break;
             }
+            let idx = start_idx + rel_idx;
             let is_current = overlay.current == Some(idx);
             let first = m.abs_start.max(visible_top);
             let last = m.abs_end.min(visible_bottom - 1);

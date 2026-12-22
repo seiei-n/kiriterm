@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{
     Bounds, ClipboardItem, Context, Font, FontFeatures, FontStyle, FontWeight, Modifiers,
-    MouseButton, Pixels, Point, RenderImage, SharedString, Window, px,
+    MouseButton, Pixels, Point, RenderImage, SharedString, Task, Window, px,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -260,9 +260,12 @@ pub struct TerminalSession {
     pub error: Option<String>,
     pub bell_count: u64,
     pub attention: bool,
+    pub last_notification: Option<(String, String)>,
     pub theme: Theme,
     pub cursor_blink: bool,
     pub blink_on: bool,
+    blink_active: bool,
+    blink_task: Option<Task<()>>,
     pub last_activity: std::time::Instant,
     /// Runtime palette overrides from `OSC 1337;SetColors`.
     pub color_overrides: HashMap<String, Rgb>,
@@ -326,9 +329,12 @@ impl TerminalSession {
             error: None,
             bell_count: 0,
             attention: false,
+            last_notification: None,
             theme: opts.theme.clone(),
             cursor_blink: opts.cursor_blink,
             blink_on: true,
+            blink_active: true,
+            blink_task: None,
             last_activity: std::time::Instant::now(),
             color_overrides: HashMap::new(),
             tab_color: None,
@@ -374,9 +380,19 @@ impl TerminalSession {
                 });
 
                 cx.spawn(async move |this, cx| {
-                    while let Ok(chunk) = read_rx.recv_async().await {
+                    // Drain bursts of queued PTY chunks in one update so fast
+                    // output does not trigger redundant repaints per chunk.
+                    const MAX_BATCH_BYTES: usize = 256 * 1024;
+                    while let Ok(first) = read_rx.recv_async().await {
+                        let mut batch = first;
+                        while batch.len() < MAX_BATCH_BYTES {
+                            match read_rx.try_recv() {
+                                Ok(next) => batch.extend_from_slice(&next),
+                                Err(_) => break,
+                            }
+                        }
                         let updated = this.update(cx, |session, cx| {
-                            session.feed(&chunk, cx);
+                            session.feed(&batch, cx);
                             cx.notify();
                         });
                         if updated.is_err() {
@@ -396,23 +412,7 @@ impl TerminalSession {
             }
         }
 
-        if opts.cursor_blink {
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(530))
-                        .await;
-                    let alive = this.update(cx, |session, cx| {
-                        session.blink_on = !session.blink_on;
-                        cx.notify();
-                    });
-                    if alive.is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
+        session.sync_blink_task(cx);
 
         session
     }
@@ -476,9 +476,12 @@ impl TerminalSession {
             error: None,
             bell_count: 0,
             attention: false,
+            last_notification: None,
             theme,
             cursor_blink,
             blink_on: true,
+            blink_active: false,
+            blink_task: None,
             last_activity: std::time::Instant::now(),
             color_overrides: HashMap::new(),
             tab_color: None,
@@ -490,24 +493,64 @@ impl TerminalSession {
             tmux_events: Vec::new(),
             probe_buf: Vec::new(),
         };
-        if cursor_blink {
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(530))
-                        .await;
-                    let alive = this.update(cx, |session, cx| {
-                        session.blink_on = !session.blink_on;
-                        cx.notify();
-                    });
-                    if alive.is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
+        let mut session = session;
+        session.sync_blink_task(cx);
         session
+    }
+
+    /// Enable or disable cursor blinking on this session, starting or stopping
+    /// the background blink timer accordingly.
+    pub fn set_cursor_blink(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.cursor_blink == enabled {
+            return;
+        }
+        self.cursor_blink = enabled;
+        self.blink_on = true;
+        self.sync_blink_task(cx);
+    }
+
+    #[cfg(test)]
+    pub fn has_blink_task(&self) -> bool {
+        self.blink_task.is_some()
+    }
+
+    /// Mark whether this pane is currently the focused, visible active pane.
+    /// Background/unfocused panes stop their blink timers to avoid idle wakes.
+    pub fn set_blink_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.blink_active == active {
+            return;
+        }
+        self.blink_active = active;
+        if active {
+            self.blink_on = true;
+        }
+        self.sync_blink_task(cx);
+    }
+
+    fn sync_blink_task(&mut self, cx: &mut Context<Self>) {
+        if self.cursor_blink && self.blink_active && !self.exited {
+            if self.blink_task.is_none() {
+                self.blink_task = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(530))
+                            .await;
+                        let alive = this.update(cx, |session, cx| {
+                            if !session.cursor_blink || !session.blink_active || session.exited {
+                                return;
+                            }
+                            session.blink_on = !session.blink_on;
+                            cx.notify();
+                        });
+                        if alive.is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+        } else {
+            self.blink_task = None;
+        }
     }
 
     /// Channel to write raw bytes to this session's PTY (used by tmux panes
@@ -658,6 +701,7 @@ impl TerminalSession {
 
     fn on_pty_closed(&mut self) {
         self.exited = true;
+        self.blink_task = None;
         if let Some(child) = &mut self.child {
             let _ = child.try_wait();
         }
@@ -778,7 +822,10 @@ impl TerminalSession {
                     self.open_annotation = Some(self.annotations.len() - 1);
                 }
             }
-            Iterm2Event::RequestAttention(_) => self.attention = true,
+            Iterm2Event::RequestAttention(kind) => {
+                self.attention = !matches!(kind, crate::iterm2::Attention::No);
+                crate::macos::request_attention(kind);
+            }
             Iterm2Event::Badge(text) => {
                 self.badge = if text.is_empty() { None } else { Some(text) };
             }
@@ -807,6 +854,8 @@ impl TerminalSession {
             },
             Iterm2Event::DesktopNotification { title, body } => {
                 log::info!("desktop notification: {title} {body}");
+                self.last_notification = Some((title.clone(), body.clone()));
+                crate::macos::send_notification(&title, &body);
             }
         }
     }
@@ -898,6 +947,8 @@ impl TerminalSession {
                 }
                 RioEvent::DesktopNotification { title, body } => {
                     log::info!("desktop notification: {title} {body}");
+                    self.last_notification = Some((title.clone(), body.clone()));
+                    crate::macos::send_notification(&title, &body);
                 }
                 _ => {}
             }

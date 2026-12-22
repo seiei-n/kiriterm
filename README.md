@@ -45,12 +45,14 @@ GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロ
     「New Tab: <プロファイル名>」からそのプロファイルで新規タブを開けます
   - 新しいタブ・分割ペインはアクティブなペインのプロファイルを引き継ぎます
 - **tmux ネイティブ統合 (`tmux -CC`)**：tmux の control mode を検出し、tmux のウィンドウをネイティブのタブ、
-  ペインをネイティブの分割ペインとしてミラー
+  ペインをネイティブの分割ペインとしてミラー（他の通常タブはそのまま保持）
+  - 既存セッションへアタッチした際も `capture-pane -p -e` で既存の画面・スクロールバック・カーソル位置を復元
   - `%layout-change` を解析して分割構成・比率を同期、`%output` を各ペインの端末エミュレータへ供給
   - キー入力・ペースト・IME は `send-keys -H` で tmux へ、`Cmd+T` は `new-window`、`Cmd+D` / `Cmd+Shift+D` は
     `split-window -h/-v`、`Cmd+W` は `kill-pane` / `kill-window`、タブ・ペイン切替は `select-window` / `select-pane`
   - ウィンドウサイズ変更は `refresh-client -C` で tmux に通知
-  - tmux 終了時は元のシェルに戻る（プロファイルのコマンドとして起動した場合はウィンドウを閉じる）
+  - tmux 終了時は元のシェルに戻る（プロファイルのコマンドとして起動した場合はそのタブだけ閉じる）
+- **複数ウィンドウ (`Cmd+N`)**：アクティブウィンドウの作業ディレクトリを引き継いで独立したウィンドウを開き、グローバルホットキーも全ウィンドウで共有して動作
 - **設定画面 (Cmd+, / `--settings`)**：シンプルなオーバーレイUIで
   テーマ / フォント / フォントサイズ / 行間 / パディング / スクロールバック / 既定プロファイル / ホットキー /
   背景の不透明度・ブラー / カーソル点滅 / 選択時コピー / Option as Meta を変更可能。変更は即座に反映され
@@ -77,7 +79,7 @@ GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロ
 | OSC 1337 `CopyToClipboard=name` … `EndCopy` | ✅ 間のテキストを画面に出さずクリップボードへ（`\r\n` は `\n` に正規化） |
 | OSC 1337 `AddAnnotation` / `AddHiddenAnnotation` / `AddNote` | ✅ 行末マーカー＋注釈範囲の下線＋ポップアップ（`AddAnnotation` は即表示、Hidden はホバーで表示、Esc で閉じる） |
 | OSC 1337 `Badge=base64` | ✅ 右下にバッジ描画 |
-| OSC 1337 `RequestAttention` | ✅ フラグ記録 |
+| OSC 1337 `RequestAttention` | ✅ Dock アイコンバウンス（Critical / Informational / Cancel）＋裏タブ通知ドット表示 |
 | OSC 1337 `HighlightCursorLine=yes/no` | ✅ カーソル行ハイライト |
 | OSC 1337 `CursorShape=n` | ✅ ブロック / バー / 下線 |
 | OSC 1337 `Capabilities` (Feature Reporting) | ✅ `TERM_FEATURES` も設定 |
@@ -85,7 +87,7 @@ GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロ
 | OSC 1337 `ReportCellSize` / `ReportVariable` / `StealFocus` | ✅ セルサイズ・主要セッション変数（name/path/columns/rows/width/height）を応答、フォーカス要求 |
 | OSC 9;4 進捗バー | ✅ タブ下部に進捗バー表示（通常 / エラー赤 / 一時停止黄 / 不定） |
 | OSC 133 シェル統合 `A` / `B` / `C` / `D[;exit]` | ✅ プロンプトマーク・終了コード・プロンプトジャンプ |
-| OSC 9 / OSC 777 デスクトップ通知 | ✅ 受信（ログ出力） |
+| OSC 9 / OSC 777 デスクトップ通知 | ✅ macOS ネイティブ通知を非同期送信 |
 | `.itermcolors` カラープリセット読み込み | ✅ `--theme path.itermcolors` または設定 |
 | iTerm2 デフォルトキーマップ | ✅ Option as Meta、Cmd+←/→ = Ctrl-A/E、Cmd+⌫ = Ctrl-U、Option+←/→ = Esc b/f、Option+⌫ = Ctrl-W |
 | OSC 8 ハイパーリンク | ✅ Cmd+クリックで開く |
@@ -93,8 +95,7 @@ GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロ
 | iTerm2 公式シェル統合スクリプト | ✅ 出力する OSC 133 / 1337 を解釈 |
 
 ### 未対応（今後の余地）
-- tmux ネイティブ統合は基本機能のみ（tmux のステータスバーやコピーモード UI のネイティブ化、既存セッションへ
-  アタッチした際の既存画面の再取得は未対応。必要なら `tmux new -A -s main` の代わりに新規セッションで確認を）
+- tmux のステータスバーやコピーモード UI 自体のネイティブ化
 
 ## ビルドと実行
 
@@ -178,6 +179,7 @@ default_directory = "~/src"
 ## キーバインド
 | キー | 動作 |
 |---|---|
+| Cmd+N | 新規ウィンドウ |
 | Cmd+T | 新規タブ |
 | Cmd+D / Cmd+Shift+D | アクティブペインを左右 / 上下に分割 |
 | Cmd+W | アクティブペインを閉じる（最後のペインならタブを閉じる） |
@@ -211,8 +213,17 @@ iTerm2 を検出して動作を変えるツール（imgcat など）もそのま
 ## 構成
 ```
 src/
-  main.rs             エントリポイント、CLI、アクション、メニュー
-  app.rs              ルートビュー（タブバー、キー処理、マウス、IME、アクション）
+  main.rs             エントリポイント、CLI、アクション、メニュー、ウィンドウ生成
+  macos.rs            macOS ネイティブ通知（OSC 9 / 777）と Dock アテンション
+  app/
+    mod.rs            ルートビュー（AppView、タブ/ペイン/キー/マウス/IME、共有ホットキー）
+    layout.rs         分割レイアウトツリー（LayoutNode）・Tab・Pane
+    profile.rs        プロファイル解決・フォントフォールバック検出・設定選択肢
+    tmux_ui.rs        tmux -CC 統合（タブ分離・アタッチ時画面復元・イベント処理）
+    search.rs         端末内正規表現検索（Cmd+F）
+    settings.rs       GUI 設定オーバーレイ（Cmd+,）
+    render_ui.rs      タブバー・右クリックメニュー・分割ペイン描画
+    tests.rs          GPUI E2E / 統合テスト
   config.rs           設定ファイル
   theme.rs            テーマと .itermcolors パーサ
   iterm2.rs           OSC 1337 / OSC 133 / OSC 9 のストリーミングフィルタ（順序保持）
@@ -221,9 +232,9 @@ src/
   tmux.rs             tmux control mode プロトコル・レイアウト文字列のパーサ
   shell_integration.rs 組み込みシェル統合スクリプトのインストールと zsh ブートストラップ
   term/
-    mod.rs            セッション（PTY、rio-vt、イベント処理、マウス、キー入力、画像）
+    mod.rs            セッション（PTY バッチ読み取り、rio-vt、点滅制御、イベント処理、マウス、キー入力、画像）
     input.rs          GPUI Keystroke → xterm / iTerm2 / Kitty キーエンコード
-    render.rs         GPUI 描画（セル、テキスト、カーソル、画像、マーク、スクロールバー）
+    render.rs         GPUI 描画（セル、テキスト、カーソル、検索二分探索、画像、マーク、スクロールバー）
 shell-integration/    zsh / bash / fish 用スクリプト
 scripts/bundle.sh     gpterm.app 生成（アイコン・Info.plist・署名）
 scripts/release.sh    release ビルド＋署名＋任意で公証
@@ -246,7 +257,7 @@ assets/               アプリアイコン (icon-1024.png / AppIcon.icns)
   CSI u でエンコードします。
 
 ## テスト
-`cargo test` で 52 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
+`cargo test` で 56 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
 `.itermcolors` パース、設定パース、キーエンコード（iTerm2 キーマップ / Kitty プロトコル）、シェル統合スクリプトに加え、
 GPUI のテストウィンドウ上で実際にキー入力をシミュレートして PTY への入力・エコー・タブ操作・IME の未確定/確定・
 ブラケットペースト、特殊キー（Cmd+←/→、Option+←、Ctrl+Space、矢印、Shift+Tab、Backspace、UTF-8）の
