@@ -109,12 +109,24 @@ python3 scripts/bench.py run --runs 5
 
 ## クイックスタート
 
-### 必要環境
-- **macOS 14+**（Apple Silicon）
-- **Rust**（[`rust-toolchain.toml`](rust-toolchain.toml) で指定）
-- **Xcode** ＋ **Metal Toolchain**（`xcodebuild -downloadComponent MetalToolchain`）
+### Homebrew でインストール（おすすめ）
 
-### ビルドとインストール
+```sh
+brew install --cask seiei-n/tap/kiriterm
+```
+
+> **補足:** Apple Developer ID による公証前のビルドで初回起動が Gatekeeper に止められる場合は、以下を実行してください：
+> ```sh
+> xattr -cr /Applications/KiriTerm.app
+> ```
+
+### `.dmg` をダウンロード
+
+[GitHub Releases](https://github.com/seiei-n/kiriterm/releases/latest) から最新の `KiriTerm-<version>-macos-arm64.dmg` をダウンロードし、**KiriTerm.app** を **Applications** へドラッグします。
+
+### ソースからビルド
+
+必要環境：**macOS 14+**（Apple Silicon）、**Rust**（[`rust-toolchain.toml`](rust-toolchain.toml)）、**Xcode** ＋ **Metal Toolchain**（`xcodebuild -downloadComponent MetalToolchain`）。
 
 ```sh
 git clone https://github.com/seiei-n/kiriterm.git
@@ -124,10 +136,8 @@ cd kiriterm
 scripts/bundle.sh release
 cp -R target/KiriTerm.app /Applications/
 
-# 任意: `kiriterm` コマンドを PATH に通す
-mkdir -p ~/.local/bin
-printf '#!/bin/sh\nexec "/Applications/KiriTerm.app/Contents/MacOS/kiriterm" "$@"\n' > ~/.local/bin/kiriterm
-chmod +x ~/.local/bin/kiriterm
+# 任意: 配布用 .dmg を生成
+scripts/dmg.sh
 ```
 
 ### ソースから直接起動

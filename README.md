@@ -109,12 +109,24 @@ python3 scripts/bench.py run --runs 5
 
 ## Quick Start
 
-### Prerequisites
-- **macOS 14+** (Apple Silicon)
-- **Rust** (pinned via [`rust-toolchain.toml`](rust-toolchain.toml))
-- **Xcode** + **Metal Toolchain** (`xcodebuild -downloadComponent MetalToolchain`)
+### Install via Homebrew (Recommended)
 
-### Build & Install
+```sh
+brew install --cask seiei-n/tap/kiriterm
+```
+
+> **Note:** Until notarized with an Apple Developer ID certificate, if macOS Gatekeeper blocks the first launch, run:
+> ```sh
+> xattr -cr /Applications/KiriTerm.app
+> ```
+
+### Download `.dmg`
+
+Grab the latest `KiriTerm-<version>-macos-arm64.dmg` from [GitHub Releases](https://github.com/seiei-n/kiriterm/releases/latest) and drag **KiriTerm.app** into **Applications**.
+
+### Build from Source
+
+Prerequisites: **macOS 14+** (Apple Silicon), **Rust** ([`rust-toolchain.toml`](rust-toolchain.toml)), **Xcode** + **Metal Toolchain** (`xcodebuild -downloadComponent MetalToolchain`).
 
 ```sh
 git clone https://github.com/seiei-n/kiriterm.git
@@ -124,10 +136,8 @@ cd kiriterm
 scripts/bundle.sh release
 cp -R target/KiriTerm.app /Applications/
 
-# Optional: add `kiriterm` CLI launcher to PATH
-mkdir -p ~/.local/bin
-printf '#!/bin/sh\nexec "/Applications/KiriTerm.app/Contents/MacOS/kiriterm" "$@"\n' > ~/.local/bin/kiriterm
-chmod +x ~/.local/bin/kiriterm
+# Optional: build a drag-and-drop .dmg
+scripts/dmg.sh
 ```
 
 ### Run from Source

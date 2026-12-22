@@ -31,4 +31,14 @@ else
   echo "Skipping notarization (set CODESIGN_IDENTITY and NOTARY_PROFILE to enable)."
 fi
 
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+DMG="target/KiriTerm-${VERSION}-macos-arm64.dmg"
+scripts/dmg.sh "$APP" "$DMG"
+
+if [ -n "${NOTARY_PROFILE:-}" ] && [ -n "${CODESIGN_IDENTITY:-}" ] && [ "$CODESIGN_IDENTITY" != "-" ]; then
+  xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$DMG"
+fi
+
 echo "Release app: $APP"
+echo "Release dmg: $DMG"
