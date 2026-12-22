@@ -1,12 +1,15 @@
 [package]
-name = "gpterm"
+name = "kiriterm"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "An iTerm2-compatible terminal emulator built with GPUI"
+description = "KiriTerm — an iTerm2-compatible macOS terminal emulator built with GPUI"
+readme = "README.md"
+keywords = ["terminal", "emulator", "gpui", "iterm2", "macos"]
+categories = ["command-line-utilities", "gui"]
 
 [[bin]]
-name = "gpterm"
+name = "kiriterm"
 path = "src/main.rs"
 
 [dependencies]

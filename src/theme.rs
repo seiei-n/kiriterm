@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn parses_itermcolors() {
-        let dir = std::env::temp_dir().join(format!("gpterm-theme-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kiriterm-theme-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Sample.itermcolors");
         std::fs::write(&path, SAMPLE).unwrap();

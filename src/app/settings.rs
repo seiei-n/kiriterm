@@ -32,11 +32,11 @@ impl AppView {
                         self.hotkey_id.store(hotkey.id(), Ordering::Relaxed);
                         self._hotkey_manager = Some(manager);
                     }
-                    Err(err) => eprintln!("gpterm: failed to register hotkey '{spec}': {err}"),
+                    Err(err) => eprintln!("kiriterm: failed to register hotkey '{spec}': {err}"),
                 },
-                Err(err) => eprintln!("gpterm: failed to initialize global hotkeys: {err}"),
+                Err(err) => eprintln!("kiriterm: failed to initialize global hotkeys: {err}"),
             },
-            None => eprintln!("gpterm: invalid hotkey '{spec}'"),
+            None => eprintln!("kiriterm: invalid hotkey '{spec}'"),
         }
     }
 
@@ -72,7 +72,7 @@ impl AppView {
         window.set_background_appearance(self.window_background_appearance());
         if !cfg!(test) {
             if let Err(err) = self.config.save() {
-                eprintln!("gpterm: failed to save config: {err:#}");
+                eprintln!("kiriterm: failed to save config: {err:#}");
             }
         }
         self.reregister_hotkey(cx);
@@ -702,7 +702,7 @@ impl AppView {
                     .mt_2()
                     .text_xs()
                     .text_color(dim_color)
-                    .child("Changes apply immediately and are saved to ~/.config/gpterm/config.toml. Scrollback applies to new panes."),
+                    .child("Changes apply immediately and are saved to ~/.config/kiriterm/config.toml. Scrollback applies to new panes."),
             );
 
         let backdrop = div()

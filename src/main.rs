@@ -18,7 +18,7 @@ use app::{AppView, CliOptions, GlobalHotkeyState};
 use config::Config;
 
 actions!(
-    gpterm,
+    kiriterm,
     [
         NewWindow,
         NewTab,
@@ -42,7 +42,7 @@ actions!(
     ]
 );
 
-/// Open a new gpterm terminal window. When other windows are already open,
+/// Open a new KiriTerm terminal window. When other windows are already open,
 /// cascades the new window slightly down-right so it doesn't completely hide
 /// the existing window.
 pub fn open_terminal_window(cli: CliOptions, cx: &mut App) {
@@ -54,7 +54,7 @@ pub fn open_terminal_window(cli: CliOptions, cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: Some("gpterm".into()),
+            title: Some("KiriTerm".into()),
             appears_transparent: false,
             traffic_light_position: None,
         }),
@@ -70,13 +70,13 @@ pub fn open_terminal_window(cli: CliOptions, cx: &mut App) {
 
 fn print_help() {
     println!(
-        "gpterm {} — an iTerm2-compatible terminal emulator built with GPUI
+        "KiriTerm {} — an iTerm2-compatible macOS terminal emulator built with GPUI
 
 USAGE:
-    gpterm [OPTIONS] [-- COMMAND [ARGS...]]
+    kiriterm [OPTIONS] [-- COMMAND [ARGS...]]
 
 OPTIONS:
-    --profile <NAME>            Profile to use for the first tab (gpterm
+    --profile <NAME>            Profile to use for the first tab (KiriTerm
                                 [profiles.*] or an imported iTerm2 profile)
     --list-profiles             List available profiles (including iTerm2's)
     --hotkey <COMBO>            Global hotkey to show/hide the window
@@ -94,7 +94,7 @@ OPTIONS:
     -V, --version               Show version
 
 CONFIG:
-    ~/.config/gpterm/config.toml
+    ~/.config/kiriterm/config.toml
 
 KEY BINDINGS (iTerm2-style defaults):
     Cmd+N                       New window
@@ -127,7 +127,7 @@ fn list_profiles() {
     let config = match Config::load() {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("gpterm: {err:#}");
+            eprintln!("kiriterm: {err:#}");
             Config::default()
         }
     };
@@ -166,7 +166,7 @@ fn main() {
                 return;
             }
             "-V" | "--version" => {
-                println!("gpterm {}", env!("CARGO_PKG_VERSION"));
+                println!("kiriterm {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             "--profile" => {
@@ -208,7 +208,7 @@ fn main() {
                 break;
             }
             other => {
-                eprintln!("gpterm: unknown argument '{other}'\n");
+                eprintln!("kiriterm: unknown argument '{other}'\n");
                 print_help();
                 std::process::exit(2);
             }
@@ -233,10 +233,10 @@ fn main() {
         });
         GlobalHotkeyState::init(initial_hotkey.as_deref(), cx);
         cx.set_menus([
-            Menu::new("gpterm").items([
+            Menu::new("KiriTerm").items([
                 MenuItem::action("Settings…", OpenSettings),
                 MenuItem::separator(),
-                MenuItem::action("Quit gpterm", Quit),
+                MenuItem::action("Quit KiriTerm", Quit),
             ]),
             Menu::new("Shell").items([
                 MenuItem::action("New Window", NewWindow),

@@ -117,11 +117,11 @@ impl GlobalHotkeyState {
                         self.hotkey_id.store(hotkey.id(), Ordering::Relaxed);
                         self.manager = Some(manager);
                     }
-                    Err(err) => eprintln!("gpterm: failed to register hotkey '{spec}': {err}"),
+                    Err(err) => eprintln!("kiriterm: failed to register hotkey '{spec}': {err}"),
                 },
-                Err(err) => eprintln!("gpterm: failed to initialize global hotkeys: {err}"),
+                Err(err) => eprintln!("kiriterm: failed to initialize global hotkeys: {err}"),
             },
-            None => eprintln!("gpterm: invalid hotkey '{spec}'"),
+            None => eprintln!("kiriterm: invalid hotkey '{spec}'"),
         }
     }
 }
@@ -214,7 +214,7 @@ impl AppView {
             match Config::load() {
                 Ok(c) => c,
                 Err(err) => {
-                    eprintln!("gpterm: {err:#}");
+                    eprintln!("kiriterm: {err:#}");
                     Config::default()
                 }
             }
@@ -265,7 +265,7 @@ impl AppView {
             match shell_integration::install() {
                 Ok(installed) => Some(installed),
                 Err(err) => {
-                    eprintln!("gpterm: shell integration unavailable: {err:#}");
+                    eprintln!("kiriterm: shell integration unavailable: {err:#}");
                     None
                 }
             }
@@ -292,14 +292,14 @@ impl AppView {
                                 hotkey_manager = Some(manager);
                             }
                             Err(err) => {
-                                eprintln!("gpterm: failed to register hotkey '{spec}': {err}");
+                                eprintln!("kiriterm: failed to register hotkey '{spec}': {err}");
                             }
                         },
                         Err(err) => {
-                            eprintln!("gpterm: failed to initialize global hotkeys: {err}");
+                            eprintln!("kiriterm: failed to initialize global hotkeys: {err}");
                         }
                     },
-                    None => eprintln!("gpterm: invalid hotkey '{spec}'"),
+                    None => eprintln!("kiriterm: invalid hotkey '{spec}'"),
                 }
             }
         }
@@ -731,7 +731,7 @@ impl AppView {
         cx.notify();
     }
 
-    /// Open a new tab using the named profile (gpterm or imported iTerm2).
+    /// Open a new tab using the named profile (KiriTerm or imported iTerm2).
     fn new_tab_with_profile(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.get(self.active).is_some_and(Tab::is_tmux) {
             self.tmux_send("new-window");
@@ -1587,8 +1587,8 @@ impl Render for AppView {
             .tabs
             .get(self.active)
             .map(|t| t.active_session().read(cx).display_title())
-            .unwrap_or_else(|| "gpterm".into());
-        let full_title = format!("{title} — gpterm");
+            .unwrap_or_else(|| "KiriTerm".into());
+        let full_title = format!("{title} — KiriTerm");
         if full_title != self.last_title {
             window.set_window_title(&full_title);
             self.last_title = full_title;
@@ -1603,7 +1603,7 @@ impl Render for AppView {
         let settings = self.render_settings(cx);
 
         div()
-            .id("gpterm-root")
+            .id("kiriterm-root")
             .relative()
             .size_full()
             .flex()

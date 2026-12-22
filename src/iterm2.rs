@@ -447,7 +447,7 @@ impl Iterm2Filter {
                 }
             }
             b"Capabilities" => push_event(bytes, segments, Iterm2Event::Capabilities),
-            // Other known commands have no visual effect in gpterm; swallow
+            // Other known commands have no visual effect in KiriTerm; swallow
             // them instead of leaking them to the parser.
             _ => {}
         }

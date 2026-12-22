@@ -1109,7 +1109,7 @@ async fn tmux_control_mode_mirrors_windows_and_panes(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     cx.executor().allow_parking();
     cx.update(|cx| crate::app::bind_keys(cx));
-    let server = format!("gpterm_it_{}", std::process::id());
+    let server = format!("kiriterm_it_{}", std::process::id());
     let _server_guard = TmuxServerGuard(server.clone());
     let _ = std::process::Command::new("tmux")
         .args(["-L", &server, "kill-server"])
@@ -1433,8 +1433,8 @@ async fn tmux_attach_preserves_existing_tabs_and_restores_screen(cx: &mut TestAp
     cx.update(|cx| crate::app::bind_keys(cx));
 
     // Create a detached tmux session that already rendered content BEFORE
-    // gpterm ever attaches to it.
-    let server = format!("gpterm_attach_{}", std::process::id());
+    // KiriTerm ever attaches to it.
+    let server = format!("kiriterm_attach_{}", std::process::id());
     let _server_guard = TmuxServerGuard(server.clone());
     let _ = std::process::Command::new("tmux")
         .args(["-L", &server, "kill-server"])

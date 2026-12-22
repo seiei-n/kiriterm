@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build gpterm.app (macOS) from a cargo build.
+# Build KiriTerm.app (macOS) from a cargo build.
 #
 # Usage: scripts/bundle.sh [debug|release]
 # Env:
@@ -16,13 +16,13 @@ case "$PROFILE" in
 esac
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-BIN="target/$PROFILE/gpterm"
-APP="target/gpterm.app"
+BIN="target/$PROFILE/kiriterm"
+APP="target/KiriTerm.app"
 IDENTITY="${CODESIGN_IDENTITY:--}"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/gpterm"
+cp "$BIN" "$APP/Contents/MacOS/kiriterm"
 cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -30,19 +30,19 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>gpterm</string>
-  <key>CFBundleDisplayName</key><string>gpterm</string>
-  <key>CFBundleIdentifier</key><string>dev.gpterm.app</string>
+  <key>CFBundleName</key><string>KiriTerm</string>
+  <key>CFBundleDisplayName</key><string>KiriTerm</string>
+  <key>CFBundleIdentifier</key><string>dev.kiriterm.app</string>
   <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleExecutable</key><string>gpterm</string>
+  <key>CFBundleExecutable</key><string>kiriterm</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
-  <key>NSHumanReadableCopyright</key><string>gpterm ${VERSION}</string>
+  <key>NSHumanReadableCopyright</key><string>KiriTerm ${VERSION}</string>
 </dict>
 </plist>
 PLIST

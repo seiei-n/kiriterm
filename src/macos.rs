@@ -46,12 +46,12 @@ mod imp {
             return;
         }
         let title = if title.trim().is_empty() {
-            "gpterm".to_string()
+            "KiriTerm".to_string()
         } else {
             title.to_string()
         };
         let body = body.to_string();
-        if body.is_empty() && title == "gpterm" {
+        if body.is_empty() && title == "KiriTerm" {
             return;
         }
         // Pass title and body via argv (`on run argv`) so arbitrary text can

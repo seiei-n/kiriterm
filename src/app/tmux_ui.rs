@@ -24,7 +24,7 @@ pub(super) struct TmuxWindow {
     pub(super) active_pane: Option<u32>,
 }
 
-/// Metadata parsed from `__GPTERM_CAP__` right before a `capture-pane` response block.
+/// Metadata parsed from `__KIRITERM_CAP__` right before a `capture-pane` response block.
 pub(super) struct PendingCapture {
     pub(super) pane: u32,
     pub(super) cursor_x: usize,
@@ -223,7 +223,7 @@ impl AppView {
                         if line.is_empty() {
                             continue;
                         }
-                        if let Some(rest) = line.strip_prefix("__GPTERM_CAP__ ") {
+                        if let Some(rest) = line.strip_prefix("__KIRITERM_CAP__ ") {
                             if let Some(meta) = parse_capture_header(rest) {
                                 tmux.expect_capture = Some(meta);
                             }
@@ -398,7 +398,7 @@ impl AppView {
             return;
         }
         let cmd = format!(
-            "display-message -p -t %{pane} '__GPTERM_CAP__ #{{pane_id}} #{{cursor_x}} #{{cursor_y}} #{{alternate_on}}' ; capture-pane -p -e -S -500 -t %{pane}\n"
+            "display-message -p -t %{pane} '__KIRITERM_CAP__ #{{pane_id}} #{{cursor_x}} #{{cursor_y}} #{{alternate_on}}' ; capture-pane -p -e -S -500 -t %{pane}\n"
         );
         let _ = tmux.control_tx.send(cmd.into_bytes());
     }

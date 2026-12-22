@@ -1,4 +1,4 @@
-//! User configuration (`~/.config/gpterm/config.toml`).
+//! User configuration (`~/.config/kiriterm/config.toml`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -122,11 +122,11 @@ impl Config {
     pub fn config_dir() -> PathBuf {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
             if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("gpterm");
+                return PathBuf::from(xdg).join("kiriterm");
             }
         }
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        home.join(".config").join("gpterm")
+        home.join(".config").join("kiriterm")
     }
 
     pub fn config_path() -> PathBuf {
@@ -145,7 +145,7 @@ impl Config {
         Ok(config)
     }
 
-    /// Persist the configuration to `~/.config/gpterm/config.toml`.
+    /// Persist the configuration to `~/.config/kiriterm/config.toml`.
     pub fn save(&self) -> Result<()> {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {

@@ -36,7 +36,7 @@ pub(super) fn load_theme_spec(spec: Option<&str>, profile_name: &str) -> Theme {
                 Ok(theme) => theme,
                 Err(err) => {
                     eprintln!(
-                        "gpterm: profile '{profile_name}': {err:#}; using the default theme"
+                        "kiriterm: profile '{profile_name}': {err:#}; using the default theme"
                     );
                     Theme::default_dark()
                 }

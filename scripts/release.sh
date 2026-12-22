@@ -18,10 +18,10 @@ if [ -z "${CODESIGN_IDENTITY:-}" ]; then
 fi
 scripts/bundle.sh release
 
-APP="target/gpterm.app"
+APP="target/KiriTerm.app"
 
 if [ -n "${NOTARY_PROFILE:-}" ] && [ -n "${CODESIGN_IDENTITY:-}" ] && [ "$CODESIGN_IDENTITY" != "-" ]; then
-  ZIP="target/gpterm-notarize.zip"
+  ZIP="target/KiriTerm-notarize.zip"
   ditto -c -k --keepParent "$APP" "$ZIP"
   xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
   xcrun stapler staple "$APP"
