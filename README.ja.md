@@ -44,6 +44,7 @@ Zed の [GPUI](https://www.gpui.rs/) フレームワークをベースに、PTY 
 
 ### モダンな macOS デスクトップ体験
 - **複数ウィンドウ (`Cmd+N`)**、タブ、**罫線ドラッグで比率変更できる分割ペイン**
+- **セッション自動復元** — 終了時のウィンドウ位置・タブ・分割構成/比率・プロファイル・作業ディレクトリを次回起動時に自動復元（`restore_session = true`）
 - **GUI 設定オーバーレイ (`Cmd+,`)** — テーマ・フォント・不透明度・ブラー・ホットキー・プロファイルを即座に反映
 - **グローバルホットキーウィンドウ**（`alt+space` 等）でどこからでも表示／非表示をトグル
 - **スクロールバック正規表現検索 (`Cmd+F`)**（IME 対応・件数表示・自動スクロール）
@@ -138,6 +139,7 @@ hotkey = "alt+space"             # グローバルホットキー（任意）
 background_opacity = 0.90        # 0.2〜1.0
 background_blur = true           # すりガラスブラー
 auto_check_updates = true        # 起動時に GitHub Releases の更新をチェック
+restore_session = true           # ウィンドウ・タブ・分割・作業ディレクトリを自動復元
 
 [profiles.dev]
 font_family = "FiraCode Nerd Font Mono"
@@ -207,7 +209,7 @@ default_directory = "~/src"
 ## 開発・構成
 
 ```sh
-cargo test   # ユニット・GPUI E2E・実 tmux 統合テスト（60 件）
+cargo test   # ユニット・GPUI E2E・実 tmux 統合テスト（62 件）
 ```
 
 <details>
@@ -233,6 +235,7 @@ src/
   hotkey.rs            グローバルホットキー文字列パーサ
   tmux.rs              tmux control mode プロトコル・レイアウトパーサ
   updater.rs           GitHub Releases セルフアップデータ（更新確認・署名検証・安全差し替え・再起動）
+  session.rs           セッション永続化（ウィンドウ・タブ・分割レイアウト・CWD 復元）
   shell_integration.rs 組み込みシェル統合スクリプト配置・zsh ブートストラップ
   term/
     mod.rs             PTY セッション（バッチ読取・rio-vt・オンデマンド点滅）

@@ -44,6 +44,7 @@ Built on Zed's [GPUI](https://www.gpui.rs/) framework with batched PTY I/O, on-d
 
 ### Modern macOS Desktop Ergonomics
 - **Multiple windows (`Cmd+N`)**, tabs, and arbitrarily nested **split panes** with draggable dividers
+- **Automatic session restoration** — saves open windows, tabs, split layouts/ratios, profiles, and working directories across restarts (`restore_session = true`)
 - **Live GUI Settings (`Cmd+,`)** — tweak theme, font, opacity, blur, hotkey, and profiles with instant preview
 - **Global hotkey window** (`alt+space`, etc.) to summon or hide KiriTerm from anywhere
 - **Scrollback regex search (`Cmd+F`)** with IME support, match counter, and auto-scroll
@@ -138,6 +139,7 @@ hotkey = "alt+space"             # Global hotkey toggle (optional)
 background_opacity = 0.90        # 0.2..=1.0
 background_blur = true           # Frosted glass blur
 auto_check_updates = true        # Check GitHub Releases on launch
+restore_session = true           # Restore windows, tabs, splits & cwds on launch
 
 [profiles.dev]
 font_family = "FiraCode Nerd Font Mono"
@@ -207,7 +209,7 @@ default_directory = "~/src"
 ## Development & Architecture
 
 ```sh
-cargo test   # 60 unit, GPUI E2E, and live tmux integration tests
+cargo test   # 62 unit, GPUI E2E, and live tmux integration tests
 ```
 
 <details>
@@ -233,6 +235,7 @@ src/
   hotkey.rs            Global hotkey string parser
   tmux.rs              tmux control-mode protocol & layout parser
   updater.rs           GitHub Releases self-updater (check, verify, atomic swap, relaunch)
+  session.rs           Session persistence (windows, tabs, split layouts, cwds)
   shell_integration.rs Bundled shell integration installer & zsh bootstrap
   term/
     mod.rs             PTY session (batched reads, rio-vt, on-demand blink)

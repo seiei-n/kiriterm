@@ -23,6 +23,7 @@ use gpui::prelude::*;
 use gpui::*;
 
 use crate::config::Config;
+use crate::session::{SESSION_VERSION, SavedLayout, SavedPane, SavedSession, SavedTab, SavedWindow};
 use crate::shell_integration::{self, Installed};
 use crate::term::input::InputOptions;
 use crate::term::{self, CellMetrics, SpawnOptions, TerminalSession};
@@ -34,7 +35,7 @@ use crate::{
 };
 use crate::updater::UpdateStatus;
 
-use layout::{DividerDrag, FocusDir, Pane, SplitDir, Tab};
+use layout::{DividerDrag, FocusDir, LayoutNode, Pane, SplitDir, Tab};
 use profile::{
     Profile, build_font_choices, build_hotkey_choices, build_profiles, build_theme_choices,
 };
@@ -124,6 +125,45 @@ impl GlobalHotkeyState {
             },
             None => eprintln!("kiriterm: invalid hotkey '{spec}'"),
         }
+    }
+}
+
+/// Snapshot every open KiriTerm window and persist it to `session.json`
+/// (unless disabled in config or running under tests).
+pub fn save_all_windows(cx: &mut App) {
+    if cfg!(test) {
+        return;
+    }
+    let mut should_save = false;
+    let mut windows = Vec::new();
+    for handle in cx.windows() {
+        let Some(app_handle) = handle.downcast::<AppView>() else {
+            continue;
+        };
+        if let Ok((restore, snapshot)) = app_handle.update(cx, |view, window, cx| {
+            (view.config.restore_session, view.snapshot_window(window, cx))
+        }) {
+            if restore {
+                should_save = true;
+                if let Some(saved) = snapshot {
+                    windows.push(saved);
+                }
+            }
+        }
+    }
+    if !should_save {
+        SavedSession::clear();
+        return;
+    }
+    if windows.is_empty() {
+        return;
+    }
+    let session = SavedSession {
+        version: SESSION_VERSION,
+        windows,
+    };
+    if let Err(err) = session.save() {
+        eprintln!("kiriterm: failed to save session: {err:#}");
     }
 }
 
@@ -415,8 +455,157 @@ impl AppView {
         let pane_id = self.alloc_pane_id();
         self.tabs.push(Tab::single(pane_id, session.clone(), profile));
         self.active = 0;
-        self.sync_chrome_theme();
         self.observe_session(&session, cx);
+        self.finish_start(window, cx);
+    }
+
+    /// Restore tabs, split layouts, profiles, and working directories from a
+    /// previously saved window snapshot. Falls back to a single default tab if
+    /// the snapshot has no valid tabs.
+    pub fn start_from_saved(
+        &mut self,
+        saved: SavedWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for saved_tab in saved.tabs {
+            let mut id_map: HashMap<usize, usize> = HashMap::new();
+            let mut panes: Vec<Pane> = Vec::new();
+            for sp in saved_tab.panes {
+                let profile = self
+                    .profile_by_name(&sp.profile)
+                    .cloned()
+                    .unwrap_or_else(|| self.default_profile_obj().clone());
+                let cwd = sp
+                    .cwd
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir());
+                let session = self.spawn_session(cwd, &profile, window, cx);
+                let pane_id = self.alloc_pane_id();
+                self.observe_session(&session, cx);
+                id_map.insert(sp.id, pane_id);
+                panes.push(Pane {
+                    id: pane_id,
+                    session,
+                    profile,
+                });
+            }
+            if panes.is_empty() {
+                continue;
+            }
+            let root = LayoutNode::from_saved(&saved_tab.root, &id_map, &mut self.next_split_id)
+                .unwrap_or_else(|| LayoutNode::Leaf(panes[0].id));
+            let active_pane = id_map
+                .get(&saved_tab.active_pane)
+                .copied()
+                .unwrap_or(panes[0].id);
+            self.tabs.push(Tab {
+                root,
+                panes,
+                active_pane,
+                tmux_window_id: None,
+            });
+        }
+        if self.tabs.is_empty() {
+            self.start(window, cx);
+            return;
+        }
+        self.active = saved.active_tab.min(self.tabs.len() - 1);
+        self.finish_start(window, cx);
+    }
+
+    /// Build a serializable snapshot of this window's tabs, split layouts,
+    /// profiles, and working directories.
+    pub fn snapshot_window(&self, window: &Window, cx: &App) -> Option<SavedWindow> {
+        let mut tabs: Vec<SavedTab> = Vec::new();
+        let mut active_tab = 0usize;
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            if tab.is_tmux() {
+                continue;
+            }
+            let panes: Vec<SavedPane> = tab
+                .panes
+                .iter()
+                .map(|pane| {
+                    let cwd = pane
+                        .session
+                        .read(cx)
+                        .cwd
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned());
+                    SavedPane {
+                        id: pane.id,
+                        profile: pane.profile.name.clone(),
+                        cwd,
+                    }
+                })
+                .collect();
+            if panes.is_empty() {
+                continue;
+            }
+            if idx == self.active {
+                active_tab = tabs.len();
+            }
+            tabs.push(SavedTab {
+                root: tab.root.to_saved(),
+                panes,
+                active_pane: tab.active_pane,
+            });
+        }
+        if let Some(tmux) = &self.tmux {
+            let insert_at = tmux.insert_index.min(tabs.len());
+            let cwd = tmux
+                .controller
+                .read(cx)
+                .cwd
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            let id = usize::MAX - 1;
+            let on_tmux = self.tabs.get(self.active).is_some_and(Tab::is_tmux);
+            tabs.insert(
+                insert_at,
+                SavedTab {
+                    root: SavedLayout::Leaf { id },
+                    panes: vec![SavedPane {
+                        id,
+                        profile: tmux.profile.name.clone(),
+                        cwd,
+                    }],
+                    active_pane: id,
+                },
+            );
+            if on_tmux {
+                active_tab = insert_at;
+            } else if insert_at <= active_tab {
+                active_tab += 1;
+            }
+        }
+        if tabs.is_empty() {
+            return None;
+        }
+        let bounds = window.window_bounds().get_bounds();
+        Some(SavedWindow {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+            active_tab: active_tab.min(tabs.len() - 1),
+            tabs,
+        })
+    }
+
+    pub(super) fn schedule_session_save(&self, cx: &mut Context<Self>) {
+        if cfg!(test) || !self.config.restore_session {
+            return;
+        }
+        cx.spawn(async move |_, cx| {
+            cx.update(|cx| save_all_windows(cx));
+        })
+        .detach();
+    }
+
+    fn finish_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_chrome_theme();
         let sub_in = cx.on_focus_in(&self.focus_handle, window, |this, _window, cx| {
             this.notify_focus(true, cx);
         });
@@ -461,6 +650,7 @@ impl AppView {
         if !cfg!(test) && self.config.auto_check_updates {
             self.start_update_check(false, cx);
         }
+        self.schedule_session_save(cx);
         cx.notify();
     }
 
@@ -733,6 +923,7 @@ impl AppView {
         self.observe_session(&session, cx);
         self.sync_chrome_theme();
         self.sync_active_blink(cx);
+        self.schedule_session_save(cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -760,6 +951,7 @@ impl AppView {
         self.observe_session(&session, cx);
         self.sync_chrome_theme();
         self.sync_active_blink(cx);
+        self.schedule_session_save(cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -824,6 +1016,7 @@ impl AppView {
             self.search = None;
             self.sync_chrome_theme();
             self.sync_active_blink(cx);
+            self.schedule_session_save(cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -864,6 +1057,9 @@ impl AppView {
         if empty {
             self.tabs.remove(tab_idx);
             if self.tabs.is_empty() {
+                if !cfg!(test) && cx.windows().len() <= 1 {
+                    SavedSession::clear();
+                }
                 window.remove_window();
                 return;
             }
@@ -871,6 +1067,7 @@ impl AppView {
         }
         self.sync_chrome_theme();
         self.sync_active_blink(cx);
+        self.schedule_session_save(cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -967,6 +1164,9 @@ impl AppView {
             self.pane_metrics.remove(&pane.id);
         }
         if self.tabs.is_empty() {
+            if !cfg!(test) && cx.windows().len() <= 1 {
+                SavedSession::clear();
+            }
             window.remove_window();
             return;
         }
@@ -976,6 +1176,7 @@ impl AppView {
         self.active = self.active.min(self.tabs.len() - 1);
         self.sync_chrome_theme();
         self.sync_active_blink(cx);
+        self.schedule_session_save(cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -1342,6 +1543,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if self.divider_drag.take().is_some() {
+            self.schedule_session_save(cx);
             cx.stop_propagation();
             cx.notify();
         }

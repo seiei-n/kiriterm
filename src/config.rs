@@ -92,6 +92,9 @@ pub struct Config {
     pub background_blur: bool,
     /// Automatically check GitHub Releases for updates on startup.
     pub auto_check_updates: bool,
+    /// Restore previously open windows, tabs, split panes, and working
+    /// directories on launch.
+    pub restore_session: bool,
 }
 
 impl Default for Config {
@@ -117,6 +120,7 @@ impl Default for Config {
             background_opacity: 1.0,
             background_blur: false,
             auto_check_updates: true,
+            restore_session: true,
         }
     }
 }

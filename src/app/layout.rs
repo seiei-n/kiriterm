@@ -1,7 +1,10 @@
 //! Split-pane binary layout tree, tabs, and panes.
 
+use std::collections::HashMap;
+
 use gpui::Entity;
 
+use crate::session::{SavedLayout, SavedSplitDir};
 use crate::term::TerminalSession;
 use super::profile::Profile;
 
@@ -188,6 +191,64 @@ impl LayoutNode {
                         first.collect_rects((x, y, w, h1), out);
                         second.collect_rects((x, y + h1, w, h - h1), out);
                     }
+                }
+            }
+        }
+    }
+
+    pub(super) fn to_saved(&self) -> SavedLayout {
+        match self {
+            LayoutNode::Leaf(id) => SavedLayout::Leaf { id: *id },
+            LayoutNode::Split {
+                dir,
+                ratio,
+                first,
+                second,
+                ..
+            } => SavedLayout::Split {
+                dir: match dir {
+                    SplitDir::Row => SavedSplitDir::Row,
+                    SplitDir::Column => SavedSplitDir::Column,
+                },
+                ratio: *ratio,
+                first: Box::new(first.to_saved()),
+                second: Box::new(second.to_saved()),
+            },
+        }
+    }
+
+    pub(super) fn from_saved(
+        saved: &SavedLayout,
+        id_map: &HashMap<usize, usize>,
+        next_split: &mut usize,
+    ) -> Option<Self> {
+        match saved {
+            SavedLayout::Leaf { id } => Some(LayoutNode::Leaf(*id_map.get(id)?)),
+            SavedLayout::Split {
+                dir,
+                ratio,
+                first,
+                second,
+            } => {
+                let first = Self::from_saved(first, id_map, next_split);
+                let second = Self::from_saved(second, id_map, next_split);
+                match (first, second) {
+                    (Some(f), Some(s)) => {
+                        let id = *next_split;
+                        *next_split += 1;
+                        Some(LayoutNode::Split {
+                            id,
+                            dir: match dir {
+                                SavedSplitDir::Row => SplitDir::Row,
+                                SavedSplitDir::Column => SplitDir::Column,
+                            },
+                            ratio: ratio.clamp(0.08, 0.92),
+                            first: Box::new(f),
+                            second: Box::new(s),
+                        })
+                    }
+                    (Some(only), None) | (None, Some(only)) => Some(only),
+                    (None, None) => None,
                 }
             }
         }

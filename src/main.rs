@@ -4,6 +4,7 @@ mod hotkey;
 mod iterm2;
 mod iterm_profiles;
 mod macos;
+mod session;
 mod shell_integration;
 mod term;
 mod theme;
@@ -17,6 +18,7 @@ use gpui::*;
 
 use app::{AppView, CliOptions, GlobalHotkeyState};
 use config::Config;
+use session::{SavedSession, SavedWindow};
 
 actions!(
     kiriterm,
@@ -44,6 +46,50 @@ actions!(
     ]
 );
 
+/// Open a KiriTerm window restored from a saved session snapshot.
+pub fn open_saved_window(saved: SavedWindow, cli: CliOptions, cx: &mut App) {
+    let bounds = Bounds::new(
+        point(px(saved.x), px(saved.y)),
+        size(
+            px(saved.width.clamp(320.0, 6000.0)),
+            px(saved.height.clamp(200.0, 4000.0)),
+        ),
+    );
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("KiriTerm".into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }),
+        ..Default::default()
+    };
+    cx.open_window(options, move |window, cx| {
+        let view = cx.new(|cx| AppView::new(cli, window, cx));
+        view.update(cx, |view, cx| view.start_from_saved(saved, window, cx));
+        view
+    })
+    .detach_and_log_err(cx);
+}
+
+/// Catch SIGHUP with a no-op handler in GUI mode so closing a parent terminal
+/// (such as iTerm2 when launching `kiriterm` from a shell) does not terminate
+/// KiriTerm. Unlike `SIG_IGN`, a caught signal handler is reset to `SIG_DFL`
+/// across `execve()`, so spawned child shells keep standard SIGHUP semantics.
+#[cfg(unix)]
+fn shield_gui_from_parent_sighup() {
+    const SIGHUP: i32 = 1;
+    extern "C" fn ignore_sighup(_: i32) {}
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    unsafe {
+        signal(SIGHUP, ignore_sighup);
+    }
+}
+
+#[cfg(not(unix))]
+fn shield_gui_from_parent_sighup() {}
 /// Open a new KiriTerm terminal window. When other windows are already open,
 /// cascades the new window slightly down-right so it doesn't completely hide
 /// the existing window.
@@ -267,9 +313,18 @@ fn main() {
         }
     }
 
+    shield_gui_from_parent_sighup();
     let app = gpui_platform::application();
     app.run(move |cx| {
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Quit, cx| {
+            app::save_all_windows(cx);
+            cx.quit();
+        });
+        cx.on_app_quit(|cx| {
+            app::save_all_windows(cx);
+            async {}
+        })
+        .detach();
         cx.on_action(|_: &NewWindow, cx| {
             // Inherit the active window's working directory if available.
             let cwd = cx
@@ -280,9 +335,8 @@ fn main() {
             open_terminal_window(CliOptions { cwd, ..Default::default() }, cx);
         });
         app::bind_keys(cx);
-        let initial_hotkey = cli.hotkey.clone().or_else(|| {
-            Config::load().ok().and_then(|c| c.hotkey)
-        });
+        let initial_config = Config::load().unwrap_or_default();
+        let initial_hotkey = cli.hotkey.clone().or_else(|| initial_config.hotkey.clone());
         GlobalHotkeyState::init(initial_hotkey.as_deref(), cx);
         cx.set_menus([
             Menu::new("KiriTerm").items([
@@ -325,7 +379,28 @@ fn main() {
         })
         .detach();
 
-        open_terminal_window(cli.clone(), cx);
+        let explicit_launch =
+            cli.command.is_some() || cli.cwd.is_some() || cli.profile.is_some();
+        let restored = if !explicit_launch && initial_config.restore_session {
+            match SavedSession::load() {
+                Ok(Some(saved)) if !saved.windows.is_empty() => {
+                    for win in saved.windows {
+                        open_saved_window(win, cli.clone(), cx);
+                    }
+                    true
+                }
+                Ok(_) => false,
+                Err(err) => {
+                    eprintln!("kiriterm: failed to restore session: {err:#}");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if !restored {
+            open_terminal_window(cli.clone(), cx);
+        }
         cx.activate(true);
     });
 }

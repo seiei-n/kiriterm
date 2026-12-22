@@ -255,6 +255,16 @@ impl AppView {
         self.apply_config_change(window, cx);
     }
 
+    pub(super) fn toggle_restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.restore_session = !self.config.restore_session;
+        if !self.config.restore_session && !cfg!(test) {
+            crate::session::SavedSession::clear();
+        } else {
+            self.schedule_session_save(cx);
+        }
+        self.apply_config_change(window, cx);
+    }
+
     pub(super) fn act_check_for_updates(
         &mut self,
         _: &CheckForUpdates,
@@ -336,6 +346,7 @@ impl AppView {
                     Ok(app_path) => {
                         app.update_status = UpdateStatus::Restarting(version);
                         cx.notify();
+                        super::save_all_windows(cx);
                         if updater::schedule_relaunch(&app_path).is_ok() {
                             cx.quit();
                         }
@@ -696,6 +707,18 @@ impl AppView {
                 this.toggle_auto_check_updates(window, cx);
             }),
         );
+        let restore_on = self.config.restore_session;
+        let restore_btn = settings_button(
+            ("set-toggle", 5),
+            if restore_on { "On" } else { "Off" },
+            if restore_on { accent } else { btn_bg },
+            hover_bg,
+            if restore_on { on_text } else { text_color },
+            cx.listener(|this, _e: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.toggle_restore_session(window, cx);
+            }),
+        );
         let update_controls = {
             let (status_label, action_btn) = match &self.update_status {
                 UpdateStatus::Idle => (
@@ -886,6 +909,7 @@ impl AppView {
             .child(row("Cursor blink", blink_btn.into_any_element()))
             .child(row("Copy on select", copy_btn.into_any_element()))
             .child(row("Option as Meta", meta_btn.into_any_element()))
+            .child(row("Restore session", restore_btn.into_any_element()))
             .child(row("Auto-check updates", auto_update_btn.into_any_element()))
             .child(row("Updates", update_controls))
             .child(

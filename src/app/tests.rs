@@ -1691,3 +1691,87 @@ async fn multi_window_new_window_and_independent_close(cx: &mut TestAppContext) 
     let text = wait_for(&view1, &mut vcx, "ok");
     assert!(text.contains("ok"), "Window 1 should remain usable:\n{text}");
 }
+
+#[gpui::test]
+async fn session_snapshot_and_restore_preserves_tabs_splits_and_cwds(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cx.executor().allow_parking();
+    cx.update(|cx| crate::app::bind_keys(cx));
+    let window1 = cx
+        .update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                view.update(cx, |view, cx| view.start(window, cx));
+                view
+            })
+        })
+        .await
+        .unwrap();
+    let handle1: gpui::AnyWindowHandle = window1.into();
+    let mut vcx = VisualTestContext::from_window(handle1, cx);
+    let view1 = window1.root(&mut vcx).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    vcx.run_until_parked();
+
+    // Create a 2nd tab, split it side by side, customize ratio and cwds.
+    vcx.simulate_keystrokes("cmd-t");
+    vcx.simulate_keystrokes("cmd-d");
+    vcx.update_window(handle1, |_, _window, cx| {
+        view1.update(cx, |view, cx| {
+            view.tabs[0].panes[0].session.update(cx, |s, _| {
+                s.cwd = Some(std::path::PathBuf::from("/tmp"));
+            });
+            view.tabs[1].panes[0].session.update(cx, |s, _| {
+                s.cwd = Some(std::path::PathBuf::from("/usr"));
+            });
+            view.tabs[1].panes[1].session.update(cx, |s, _| {
+                s.cwd = Some(std::path::PathBuf::from("/var"));
+            });
+            let (split_id, _, _) = view.tabs[1].root.first_split().expect("split exists");
+            view.tabs[1].root.set_split_ratio(split_id, 0.35);
+        });
+    })
+    .unwrap();
+
+    let snapshot = vcx
+        .update_window(handle1, |_, window, cx| {
+            view1.read(cx).snapshot_window(window, cx)
+        })
+        .unwrap()
+        .expect("window snapshot should exist");
+    assert_eq!(snapshot.tabs.len(), 2);
+    assert_eq!(snapshot.active_tab, 1);
+
+    // Restore into a brand-new window and verify layout, ratio, and cwds.
+    let window2 = cx
+        .update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                view.update(cx, |view, cx| view.start_from_saved(snapshot, window, cx));
+                view
+            })
+        })
+        .await
+        .unwrap();
+    let mut vcx2 = VisualTestContext::from_window(window2.into(), cx);
+    let view2 = window2.root(&mut vcx2).unwrap();
+    vcx2.run_until_parked();
+
+    let (tab_count, active_tab, split_info, cwds) = view2.read_with(&vcx2, |view, cx| {
+        let split_info = view.tabs[1].root.first_split();
+        let cwds = vec![
+            view.tabs[0].panes[0].session.read(cx).cwd.clone(),
+            view.tabs[1].panes[0].session.read(cx).cwd.clone(),
+            view.tabs[1].panes[1].session.read(cx).cwd.clone(),
+        ];
+        (view.tabs.len(), view.active, split_info, cwds)
+    });
+    assert_eq!(tab_count, 2);
+    assert_eq!(active_tab, 1);
+    let (_, dir, ratio) = split_info.expect("restored split exists");
+    assert_eq!(dir, SplitDir::Row);
+    assert!((ratio - 0.35).abs() < 0.001, "restored ratio was {ratio}");
+    assert_eq!(cwds[0], Some(std::path::PathBuf::from("/tmp")));
+    assert_eq!(cwds[1], Some(std::path::PathBuf::from("/usr")));
+    assert_eq!(cwds[2], Some(std::path::PathBuf::from("/var")));
+}
