@@ -1716,6 +1716,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "core-text",
  "flume",
  "gpui",
  "gpui_platform",
@@ -1726,6 +1727,7 @@ dependencies = [
  "regex",
  "rio-vt",
  "serde",
+ "serde_json",
  "toml 0.8.23",
 ]
 

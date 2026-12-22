@@ -34,6 +34,16 @@ GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロ
 - クリップボード (Cmd+C / Cmd+V、ブラケットペースト、OSC 52)
 - Cmd+クリックで URL / OSC 8 ハイパーリンクを開く
 - タブ（新規・閉じる・切替・クリックで選択）、ウィンドウタイトル同期
+- **プロファイル**：gpterm の `[profiles.*]` に加え、**iTerm2 のプロファイルを自動インポート**
+  - `~/Library/Preferences/com.googlecode.iterm2.plist` の `New Bookmarks` と
+    `~/Library/Application Support/iTerm2/DynamicProfiles/*.json` を読み込み
+  - フォント（PostScript 名を CoreText でファミリ名に解決、サイズも反映）、配色（プロファイル内の色定義
+    または `ColorPresets/<名前>.itermcolors`）、スクロールバック、Option キー設定、カーソル点滅、
+    選択時コピー、バッジ、作業ディレクトリ、カスタムコマンドを反映
+  - iTerm2 の tmux コントロールモード (`tmux -CC ...`) は通常の `tmux ...` として実行
+  - `--profile <NAME>` で初期プロファイルを指定、`--list-profiles` で一覧表示、右クリックメニューの
+    「New Tab: <プロファイル名>」からそのプロファイルで新規タブを開けます
+  - 新しいタブ・分割ペインはアクティブなペインのプロファイルを引き継ぎます
 - **分割ペイン**（Cmd+D で左右、Cmd+Shift+D で上下に分割。**罫線をドラッグして比率を変更**（8%〜92%）。Cmd+Option+矢印 / Cmd+[ ] でペイン間移動、Cmd+W でアクティブペインを閉じる。アクティブペインは枠線とカーソルで表示。シェルが終了したペインは自動で閉じて残りにフォーカス）
 - **検索 (Cmd+F)**：スクロールバック全体を正規表現検索（大文字を含まなければ大文字小文字を無視）、全マッチをハイライト、現在のマッチを強調表示して自動スクロール、`n/m` 件数表示、IME 入力対応
 - 日本語 IME 入力（未確定文字列はカーソル位置に下線付きでインライン表示し、確定時に PTY へ送出）
@@ -99,6 +109,8 @@ scripts/release.sh
 
 ### コマンドラインオプション
 ```
+--profile <NAME>              最初のタブで使うプロファイル (gpterm / iTerm2)
+--list-profiles               利用可能なプロファイル一覧 (iTerm2 のものも含む)
 --theme <NAME|PATH>           テーマ名 (iterm2-dark) または .itermcolors ファイル
 --font-family <NAME>          等幅フォント (デフォルト: Menlo)
 --font-size <PX>              フォントサイズ (デフォルト: 13)
@@ -122,6 +134,21 @@ cursor_blink = true
 copy_on_select = true
 default_directory = "~/src"
 padding = 8.0
+use_iterm2_profiles = true      # iTerm2 のプロファイルを自動インポート
+profile = "default"             # 既定プロファイル（iTerm2 の名前も指定可）
+
+# 名前付きプロファイル（指定した項目だけトップレベル設定を上書き）
+[profiles.dev]
+font_family = "FiraCode Nerd Font Mono"
+font_size = 15.0
+theme = "~/Downloads/SolarizedDark.itermcolors"
+shell = "/bin/zsh"
+scrollback = 20000
+option_as_meta = true
+copy_on_select = true
+cursor_blink = true
+default_directory = "~/src"
+# command = ["/usr/bin/vim"]    # シェルの代わりに実行するコマンド
 ```
 
 ## キーバインド
@@ -165,6 +192,7 @@ src/
   config.rs           設定ファイル
   theme.rs            テーマと .itermcolors パーサ
   iterm2.rs           OSC 1337 / OSC 133 / OSC 9 のストリーミングフィルタ（順序保持）
+  iterm_profiles.rs   iTerm2 プロファイルのインポート（plist / DynamicProfiles / フォント解決）
   shell_integration.rs 組み込みシェル統合スクリプトのインストールと zsh ブートストラップ
   term/
     mod.rs            セッション（PTY、rio-vt、イベント処理、マウス、キー入力、画像）
@@ -192,10 +220,11 @@ assets/               アプリアイコン (icon-1024.png / AppIcon.icns)
   CSI u でエンコードします。
 
 ## テスト
-`cargo test` で 41 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
+`cargo test` で 45 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
 `.itermcolors` パース、設定パース、キーエンコード（iTerm2 キーマップ / Kitty プロトコル）、シェル統合スクリプトに加え、
 GPUI のテストウィンドウ上で実際にキー入力をシミュレートして PTY への入力・エコー・タブ操作・IME の未確定/確定・
 ブラケットペースト、特殊キー（Cmd+←/→、Option+←、Ctrl+Space、矢印、Shift+Tab、Backspace、UTF-8）の
 PTY 到達、検索（ヒストリ全体のマッチ・スクロール・前後移動・無効な正規表現・IME 検索）を検証する
 E2E テスト、分割ペイン（作成・入力の振り分け・フォーカス移動・閉じる・終了ペインの自動除去）、
-選択時自動コピー、右クリックメニュー、カーソル点滅、`CopyToClipboard`/`EndCopy`、注釈、スクロールバードラッグ、分割罫線のドラッグリサイズ、`SetColors`・セルサイズ/変数レポート・進捗バーを含みます。
+選択時自動コピー、右クリックメニュー、カーソル点滅、`CopyToClipboard`/`EndCopy`、注釈、スクロールバードラッグ、分割罫線のドラッグリサイズ、`SetColors`・セルサイズ/変数レポート・進捗バー、プロファイルの適用と
+iTerm2 プロファイルのパース（plist / DynamicProfiles JSON）を含みます。

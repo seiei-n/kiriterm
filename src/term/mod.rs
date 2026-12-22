@@ -133,6 +133,8 @@ pub struct SpawnOptions {
     pub env: Vec<(String, String)>,
     pub theme: Theme,
     pub cursor_blink: bool,
+    /// Initial badge text (from a profile).
+    pub badge: Option<String>,
 }
 
 struct PtyParts {
@@ -279,7 +281,7 @@ impl TerminalSession {
             remote_host: None,
             user_vars: HashMap::new(),
             shell_integration: None,
-            badge: None,
+            badge: opts.badge.clone(),
             highlight_cursor_line: false,
             cursor_shape_override: None,
             marks: Vec::new(),

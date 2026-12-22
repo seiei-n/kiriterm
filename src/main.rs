@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod iterm2;
+mod iterm_profiles;
 mod shell_integration;
 mod term;
 mod theme;
@@ -11,6 +12,7 @@ use gpui::prelude::*;
 use gpui::*;
 
 use app::{AppView, CliOptions};
+use config::Config;
 
 actions!(
     gpterm,
@@ -43,6 +45,9 @@ USAGE:
     gpterm [OPTIONS] [-- COMMAND [ARGS...]]
 
 OPTIONS:
+    --profile <NAME>            Profile to use for the first tab (gpterm
+                                [profiles.*] or an imported iTerm2 profile)
+    --list-profiles             List available profiles (including iTerm2's)
     --theme <NAME|PATH>         Theme name (iterm2-dark) or a path to an
                                 iTerm2 .itermcolors color preset
     --font-family <NAME>        Monospace font family (default: Menlo)
@@ -81,6 +86,39 @@ VERSION: {}",
     );
 }
 
+fn list_profiles() {
+    let config = match Config::load() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("gpterm: {err:#}");
+            Config::default()
+        }
+    };
+    let mut names = vec!["default".to_string()];
+    let mut extra: Vec<String> = config.profiles.keys().cloned().collect();
+    extra.sort();
+    names.extend(extra);
+    if config.use_iterm2_profiles {
+        for profile in iterm_profiles::load_iterm2_profiles() {
+            if !names.contains(&profile.name) {
+                names.push(profile.name);
+            }
+        }
+    }
+    let default = if names.contains(&config.profile) {
+        config.profile.clone()
+    } else {
+        "default".to_string()
+    };
+    for name in names {
+        if name == default {
+            println!("{name} (default)");
+        } else {
+            println!("{name}");
+        }
+    }
+}
+
 fn main() {
     let mut cli = CliOptions::default();
     let mut args = std::env::args().skip(1);
@@ -92,6 +130,13 @@ fn main() {
             }
             "-V" | "--version" => {
                 println!("gpterm {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--profile" => {
+                cli.profile = args.next();
+            }
+            "--list-profiles" => {
+                list_profiles();
                 return;
             }
             "--theme" => {

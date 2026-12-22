@@ -1,5 +1,6 @@
 //! Color themes and iTerm2 `.itermcolors` color preset import.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
@@ -128,47 +129,62 @@ impl Theme {
         let dict = value
             .as_dictionary()
             .ok_or_else(|| anyhow!("{} is not an iTerm2 color preset (root is not a dict)", path.display()))?;
-        let mut theme = Self::default_dark();
-        theme.name = path
+        let mut colors: HashMap<String, Rgb> = HashMap::new();
+        for key in ITERM_COLOR_KEYS {
+            if let Some(c) = plist_color(dict, key) {
+                colors.insert((*key).to_string(), c);
+            }
+        }
+        if colors.is_empty() {
+            return Err(anyhow!("{} contains no iTerm2 colors", path.display()));
+        }
+        let name = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "itermcolors".into());
+        Ok(Self::from_iterm_color_map(&colors, &name))
+    }
 
-        if let Some(c) = plist_color(dict, "Background Color") {
-            theme.background = c;
+    /// Build a theme from iTerm2 color components keyed by their iTerm2 names
+    /// (`Background Color`, `Ansi 0 Color`, ...). Missing keys fall back to
+    /// the default dark theme.
+    pub fn from_iterm_color_map(colors: &HashMap<String, Rgb>, name: &str) -> Self {
+        let mut theme = Self::default_dark();
+        theme.name = name.to_string();
+        if let Some(c) = colors.get("Background Color") {
+            theme.background = *c;
         }
-        if let Some(c) = plist_color(dict, "Foreground Color") {
-            theme.foreground = c;
+        if let Some(c) = colors.get("Foreground Color") {
+            theme.foreground = *c;
         }
-        if let Some(c) = plist_color(dict, "Bold Color") {
-            theme.bold = c;
+        if let Some(c) = colors.get("Bold Color") {
+            theme.bold = *c;
         }
-        if let Some(c) = plist_color(dict, "Cursor Color") {
-            theme.cursor = c;
+        if let Some(c) = colors.get("Cursor Color") {
+            theme.cursor = *c;
         }
-        if let Some(c) = plist_color(dict, "Cursor Text Color") {
-            theme.cursor_text = c;
+        if let Some(c) = colors.get("Cursor Text Color") {
+            theme.cursor_text = *c;
         }
-        if let Some(c) = plist_color(dict, "Selection Color") {
-            theme.selection = c;
+        if let Some(c) = colors.get("Selection Color") {
+            theme.selection = *c;
         }
-        if let Some(c) = plist_color(dict, "Selected Text Color") {
-            theme.selected_text = c;
+        if let Some(c) = colors.get("Selected Text Color") {
+            theme.selected_text = *c;
         }
         for i in 0..16 {
-            if let Some(c) = plist_color(dict, &format!("Ansi {i} Color")) {
-                theme.ansi[i] = c;
+            let key = format!("Ansi {i} Color");
+            if let Some(c) = colors.get(&key) {
+                theme.ansi[i] = *c;
             }
         }
-
-        // Derive chrome colors from the imported palette so the window
-        // chrome matches the preset.
+        // Derive chrome colors from the palette so the window chrome matches.
         theme.tab_bar_background = theme.background.lerp(theme.foreground, 0.08);
         theme.tab_active_background = theme.background.lerp(theme.foreground, 0.18);
         theme.tab_inactive_background = theme.tab_bar_background;
         theme.tab_text = theme.foreground;
         theme.tab_inactive_text = theme.foreground.lerp(theme.background, 0.45);
-        Ok(theme)
+        theme
     }
 
     /// Resolve a named ANSI color (0..=15).
@@ -194,7 +210,34 @@ impl Theme {
     }
 }
 
-fn plist_color(dict: &plist::Dictionary, key: &str) -> Option<Rgb> {
+/// Color keys iTerm2 stores in `.itermcolors` files and profiles.
+pub const ITERM_COLOR_KEYS: [&str; 23] = [
+    "Background Color",
+    "Foreground Color",
+    "Bold Color",
+    "Cursor Color",
+    "Cursor Text Color",
+    "Selection Color",
+    "Selected Text Color",
+    "Ansi 0 Color",
+    "Ansi 1 Color",
+    "Ansi 2 Color",
+    "Ansi 3 Color",
+    "Ansi 4 Color",
+    "Ansi 5 Color",
+    "Ansi 6 Color",
+    "Ansi 7 Color",
+    "Ansi 8 Color",
+    "Ansi 9 Color",
+    "Ansi 10 Color",
+    "Ansi 11 Color",
+    "Ansi 12 Color",
+    "Ansi 13 Color",
+    "Ansi 14 Color",
+    "Ansi 15 Color",
+];
+
+pub(crate) fn plist_color(dict: &plist::Dictionary, key: &str) -> Option<Rgb> {
     let entry = dict.get(key)?.as_dictionary()?;
     let component = |name: &str| -> Option<f32> {
         entry

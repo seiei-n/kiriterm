@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::*;
 
-use crate::config::Config;
+use crate::config::{Config, ProfileConfig};
 use crate::shell_integration::{self, Installed};
 use crate::term::input::InputOptions;
 use crate::term::{self, CellMetrics, SearchMatch, SpawnOptions, TerminalSession, render};
@@ -217,6 +217,7 @@ impl LayoutNode {
 struct Pane {
     id: usize,
     session: Entity<TerminalSession>,
+    profile: Profile,
 }
 
 struct Tab {
@@ -226,10 +227,10 @@ struct Tab {
 }
 
 impl Tab {
-    fn single(id: usize, session: Entity<TerminalSession>) -> Self {
+    fn single(id: usize, session: Entity<TerminalSession>, profile: Profile) -> Self {
         Self {
             root: LayoutNode::Leaf(id),
-            panes: vec![Pane { id, session }],
+            panes: vec![Pane { id, session, profile }],
             active_pane: id,
         }
     }
@@ -242,6 +243,19 @@ impl Tab {
         self.session(self.active_pane)
             .or_else(|| self.panes.first().map(|p| p.session.clone()))
             .expect("tab has at least one pane")
+    }
+
+    fn active_profile(&self) -> &Profile {
+        self.panes
+            .iter()
+            .find(|p| p.id == self.active_pane)
+            .or_else(|| self.panes.first())
+            .map(|p| &p.profile)
+            .expect("tab has at least one pane")
+    }
+
+    fn profile_of(&self, id: usize) -> Option<Profile> {
+        self.panes.iter().find(|p| p.id == id).map(|p| p.profile.clone())
     }
 
     fn leaf_ids(&self) -> Vec<usize> {
@@ -259,6 +273,188 @@ pub struct CliOptions {
     pub font_size: Option<f32>,
     pub command: Option<Vec<String>>,
     pub cwd: Option<PathBuf>,
+    pub profile: Option<String>,
+}
+
+/// Resolved profile: everything needed to spawn and render a pane.
+#[derive(Clone)]
+struct Profile {
+    name: String,
+    font_family: SharedString,
+    fallbacks: FontFallbacks,
+    font_size: f32,
+    line_height: f32,
+    theme: Theme,
+    option_as_meta: bool,
+    scrollback: usize,
+    shell: Option<String>,
+    cursor_blink: bool,
+    copy_on_select: bool,
+    default_directory: Option<PathBuf>,
+    padding: f32,
+    command: Option<Vec<String>>,
+    badge: Option<String>,
+}
+
+fn load_theme_spec(spec: Option<&str>, profile_name: &str) -> Theme {
+    match spec {
+        Some(spec) => {
+            let resolved = Config::resolve_theme_spec(spec);
+            match Theme::load(&resolved) {
+                Ok(theme) => theme,
+                Err(err) => {
+                    eprintln!("gpterm: profile '{profile_name}': {err:#}; using the default theme");
+                    Theme::default_dark()
+                }
+            }
+        }
+        None => Theme::default_dark(),
+    }
+}
+
+/// Merge the top-level config, CLI overrides, `[profiles.*]` sections and
+/// iTerm2 profiles into concrete profiles. Returns the profiles (default
+/// first) and the default profile name.
+fn build_profiles(config: &Config, cli: &CliOptions, available_fonts: &[String]) -> (Vec<Profile>, String) {
+    let mut names: Vec<String> = vec!["default".into()];
+    let mut extra: Vec<String> = config
+        .profiles
+        .keys()
+        .filter(|name| name.as_str() != "default")
+        .cloned()
+        .collect();
+    extra.sort();
+    names.extend(extra);
+
+    let mut profiles = Vec::new();
+    for name in names {
+        let pc: ProfileConfig = config.profiles.get(&name).cloned().unwrap_or_default();
+        let font_family_str = if let Some(family) = &cli.font_family {
+            family.clone()
+        } else {
+            pc.font_family
+                .clone()
+                .or_else(|| config.font_family.clone())
+                .unwrap_or_else(|| "Menlo".into())
+        };
+        let font_family: SharedString = font_family_str.clone().into();
+        let fallback_extra = pc
+            .font_fallbacks
+            .clone()
+            .unwrap_or_else(|| config.font_fallbacks.clone());
+        let fallbacks = FontFallbacks::from_fonts(detect_fallbacks(
+            available_fonts,
+            &font_family_str,
+            &fallback_extra,
+        ));
+        let theme_spec = if cli.theme.is_some() {
+            cli.theme.clone()
+        } else {
+            pc.theme.clone().or_else(|| config.theme.clone())
+        };
+        let theme = load_theme_spec(theme_spec.as_deref(), &name);
+        let font_size = cli
+            .font_size
+            .unwrap_or_else(|| pc.font_size.unwrap_or(config.font_size));
+        let default_directory = pc
+            .default_directory
+            .clone()
+            .or_else(|| config.default_directory.clone())
+            .map(|d| expand_tilde(&d))
+            .filter(|d| d.is_dir());
+        profiles.push(Profile {
+            name: name.clone(),
+            font_family,
+            fallbacks,
+            font_size,
+            line_height: pc.line_height.unwrap_or(config.line_height),
+            theme,
+            option_as_meta: pc.option_as_meta.unwrap_or(config.option_as_meta),
+            scrollback: pc.scrollback.unwrap_or(config.scrollback),
+            shell: pc.shell.clone().or_else(|| config.shell.clone()),
+            cursor_blink: pc.cursor_blink.unwrap_or(config.cursor_blink),
+            copy_on_select: pc.copy_on_select.unwrap_or(config.copy_on_select),
+            default_directory,
+            padding: pc.padding.unwrap_or(config.padding),
+            command: pc.command.clone(),
+            badge: None,
+        });
+    }
+
+    if config.use_iterm2_profiles {
+        for ip in crate::iterm_profiles::load_iterm2_profiles() {
+            if profiles.iter().any(|p| p.name == ip.name) {
+                continue;
+            }
+            let font_family_str = if let Some(family) = &cli.font_family {
+                family.clone()
+            } else {
+                ip.font_family
+                    .clone()
+                    .filter(|family| available_fonts.iter().any(|f| f == family))
+                    .or_else(|| config.font_family.clone())
+                    .unwrap_or_else(|| "Menlo".into())
+            };
+            let font_family: SharedString = font_family_str.clone().into();
+            let fallbacks = FontFallbacks::from_fonts(detect_fallbacks(
+                available_fonts,
+                &font_family_str,
+                &config.font_fallbacks,
+            ));
+            let theme = if cli.theme.is_some() {
+                load_theme_spec(cli.theme.as_deref(), &ip.name)
+            } else {
+                ip.theme
+                    .clone()
+                    .unwrap_or_else(|| load_theme_spec(config.theme.as_deref(), &ip.name))
+            };
+            let font_size = cli
+                .font_size
+                .unwrap_or_else(|| ip.font_size.unwrap_or(config.font_size));
+            let default_directory = ip
+                .working_directory
+                .clone()
+                .map(|d| expand_tilde(&d))
+                .filter(|d| d.is_dir())
+                .or_else(|| {
+                    config
+                        .default_directory
+                        .as_ref()
+                        .map(|d| expand_tilde(d))
+                        .filter(|d| d.is_dir())
+                });
+            profiles.push(Profile {
+                name: ip.name.clone(),
+                font_family,
+                fallbacks,
+                font_size,
+                line_height: config.line_height,
+                theme,
+                option_as_meta: ip.option_as_meta.unwrap_or(config.option_as_meta),
+                scrollback: ip.scrollback.unwrap_or(config.scrollback),
+                shell: config.shell.clone(),
+                cursor_blink: ip.cursor_blink.unwrap_or(config.cursor_blink),
+                copy_on_select: ip.copy_on_select.unwrap_or(config.copy_on_select),
+                default_directory,
+                padding: config.padding,
+                command: ip.command.clone(),
+                badge: ip.badge.clone(),
+            });
+        }
+    }
+
+    let default_profile = cli
+        .profile
+        .clone()
+        .filter(|name| profiles.iter().any(|p| &p.name == name))
+        .or_else(|| {
+            profiles
+                .iter()
+                .any(|p| p.name == config.profile)
+                .then(|| config.profile.clone())
+        })
+        .unwrap_or_else(|| "default".into());
+    (profiles, default_profile)
 }
 
 /// Register the application key bindings (shared by `main` and tests).
@@ -286,10 +482,9 @@ pub fn bind_keys(cx: &mut App) {
 
 pub struct AppView {
     config: Config,
-    font_family: SharedString,
-    fallbacks: FontFallbacks,
-    font_size_px: f32,
-    line_height: f32,
+    profiles: Vec<Profile>,
+    default_profile: String,
+    /// Chrome (tab bar, search bar, menus) theme, synced to the active pane.
     theme: Theme,
     tabs: Vec<Tab>,
     active: usize,
@@ -297,7 +492,7 @@ pub struct AppView {
     next_split_id: usize,
     focus_handle: FocusHandle,
     pane_bounds: HashMap<usize, Rc<RefCell<Bounds<Pixels>>>>,
-    metrics_store: Rc<RefCell<CellMetrics>>,
+    pane_metrics: HashMap<usize, Rc<RefCell<CellMetrics>>>,
     _subscriptions: Vec<Subscription>,
     shell_integration: Option<Installed>,
     command: Option<Vec<String>>,
@@ -318,39 +513,33 @@ pub struct AppView {
 
 impl AppView {
     pub fn new(cli: CliOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut config = match Config::load() {
-            Ok(c) => c,
-            Err(err) => {
-                eprintln!("gpterm: {err:#}");
-                Config::default()
+        let config = if cfg!(test) {
+            Config::default()
+        } else {
+            match Config::load() {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("gpterm: {err:#}");
+                    Config::default()
+                }
             }
         };
-        if let Some(family) = &cli.font_family {
-            config.font_family = Some(family.clone());
-        }
-        if let Some(size) = cli.font_size {
-            config.font_size = size;
-        }
-        let font_family: SharedString = config
-            .font_family
-            .clone()
-            .unwrap_or_else(|| "Menlo".into())
-            .into();
-        let fallbacks = FontFallbacks::from_fonts(detect_fallbacks(
-            &cx.text_system().all_font_names(),
-            &font_family,
-            &config.font_fallbacks,
-        ));
-        let theme = match config.resolve_theme(cli.theme.as_deref()) {
-            Some(spec) => match Theme::load(&spec) {
-                Ok(theme) => theme,
-                Err(err) => {
-                    eprintln!("gpterm: {err:#}; using the default theme");
-                    Theme::default_dark()
-                }
-            },
-            None => Theme::default_dark(),
-        };
+        Self::new_with_config(cli, config, window, cx)
+    }
+
+    pub fn new_with_config(
+        cli: CliOptions,
+        config: Config,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let available_fonts = cx.text_system().all_font_names();
+        let (profiles, default_profile) = build_profiles(&config, &cli, &available_fonts);
+        let default_profile_obj = profiles
+            .iter()
+            .find(|p| p.name == default_profile)
+            .unwrap_or(&profiles[0])
+            .clone();
         let shell_integration = if config.shell_integration {
             match shell_integration::install() {
                 Ok(installed) => Some(installed),
@@ -362,34 +551,23 @@ impl AppView {
         } else {
             None
         };
-        let metrics = term::compute_cell_metrics(
-            window,
-            &font_family,
-            px(config.font_size),
-            config.line_height,
-        );
-        let default_cwd = cli.cwd.clone().or_else(|| {
-            config
-                .default_directory
-                .as_ref()
-                .map(|d| expand_tilde(d))
-                .filter(|d| d.is_dir())
-        });
+        let default_cwd = cli
+            .cwd
+            .clone()
+            .or_else(|| default_profile_obj.default_directory.clone());
 
         Self {
-            font_size_px: config.font_size,
-            line_height: config.line_height,
             config,
-            font_family,
-            fallbacks,
-            theme,
+            profiles,
+            default_profile,
+            theme: default_profile_obj.theme.clone(),
             tabs: Vec::new(),
             active: 0,
             next_pane_id: 0,
             next_split_id: 0,
             focus_handle: cx.focus_handle(),
             pane_bounds: HashMap::new(),
-            metrics_store: Rc::new(RefCell::new(metrics)),
+            pane_metrics: HashMap::new(),
             _subscriptions: Vec::new(),
             shell_integration,
             command: cli.command,
@@ -406,12 +584,54 @@ impl AppView {
         }
     }
 
+    fn default_profile_obj(&self) -> &Profile {
+        self.profiles
+            .iter()
+            .find(|p| p.name == self.default_profile)
+            .unwrap_or(&self.profiles[0])
+    }
+
+    fn profile_by_name(&self, name: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.name == name)
+    }
+
+    fn active_profile(&self) -> Option<&Profile> {
+        self.tabs.get(self.active).map(|tab| tab.active_profile())
+    }
+
+    fn pane_profile(&self, pane_id: usize) -> Option<Profile> {
+        self.tabs
+            .get(self.active)
+            .and_then(|tab| tab.profile_of(pane_id))
+    }
+
+    fn pane_metrics_of(&self, pane_id: usize) -> CellMetrics {
+        self.pane_metrics
+            .get(&pane_id)
+            .map(|m| *m.borrow())
+            .unwrap_or(CellMetrics {
+                width: px(8.0),
+                height: px(16.0),
+                font_size: px(13.0),
+                scale: 2.0,
+            })
+    }
+
+    /// Keep the chrome theme in sync with the active pane's profile.
+    fn sync_chrome_theme(&mut self) {
+        if let Some(profile) = self.active_profile() {
+            self.theme = profile.theme.clone();
+        }
+    }
+
     pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.default_cwd.clone();
-        let session = self.spawn_session(cwd, window, cx);
+        let profile = self.default_profile_obj().clone();
+        let session = self.spawn_session(cwd, &profile, window, cx);
         let pane_id = self.alloc_pane_id();
-        self.tabs.push(Tab::single(pane_id, session.clone()));
+        self.tabs.push(Tab::single(pane_id, session.clone(), profile));
         self.active = 0;
+        self.sync_chrome_theme();
         self.observe_session(&session, cx);
         let sub_in = cx.on_focus_in(&self.focus_handle, window, |this, _window, cx| {
             this.notify_focus(true, cx);
@@ -483,6 +703,7 @@ impl AppView {
             };
             for id in &exited_ids {
                 self.pane_bounds.remove(id);
+                self.pane_metrics.remove(id);
             }
             if empty {
                 self.tabs.remove(tab_idx);
@@ -502,6 +723,7 @@ impl AppView {
             self.marked_range = None;
             self.marked_string.clear();
             self.search = None;
+            self.sync_chrome_theme();
         }
         self.exited_check = false;
         cx.notify();
@@ -524,10 +746,8 @@ impl AppView {
         Some(tab.active_session())
     }
 
-    fn shell_name(&self) -> String {
-        let shell = self
-            .config
-            .shell
+    fn shell_name_for(shell: &Option<String>) -> String {
+        let shell = shell
             .clone()
             .filter(|s| !s.is_empty())
             .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
@@ -541,11 +761,17 @@ impl AppView {
     fn spawn_session(
         &self,
         cwd: Option<PathBuf>,
+        profile: &Profile,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalSession> {
-        let metrics = *self.metrics_store.borrow();
-        let pad = self.config.padding;
+        let metrics = term::compute_cell_metrics(
+            window,
+            &profile.font_family,
+            px(profile.font_size),
+            profile.line_height,
+        );
+        let pad = profile.padding;
         let active_dims = self.tabs.get(self.active).map(|tab| {
             let session = tab.active_session();
             let session = session.read(cx);
@@ -563,9 +789,11 @@ impl AppView {
             )
         };
         let cwd = cwd
+            .or_else(|| profile.default_directory.clone())
             .or_else(|| self.default_cwd.clone())
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
-        let env = if self.command.is_none() && self.shell_name() == "zsh" {
+        let command = self.command.clone().or_else(|| profile.command.clone());
+        let env = if command.is_none() && Self::shell_name_for(&profile.shell) == "zsh" {
             self.shell_integration
                 .as_ref()
                 .map(shell_integration::zsh_env)
@@ -574,17 +802,18 @@ impl AppView {
             Vec::new()
         };
         let opts = SpawnOptions {
-            shell: self.config.shell.clone(),
-            command: self.command.clone(),
+            shell: profile.shell.clone(),
+            command,
             cwd,
             cols,
             rows,
             cell_width: f32::from(metrics.width),
             cell_height: f32::from(metrics.height),
-            scrollback: self.config.scrollback,
+            scrollback: profile.scrollback,
             env,
-            theme: self.theme.clone(),
-            cursor_blink: self.config.cursor_blink,
+            theme: profile.theme.clone(),
+            cursor_blink: profile.cursor_blink,
+            badge: profile.badge.clone(),
         };
         cx.new(|cx| TerminalSession::new(&opts, cx))
     }
@@ -603,16 +832,41 @@ impl AppView {
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_marked(window);
         self.search = None;
-        let cwd = if self.command.is_some() {
+        let profile = self
+            .active_profile()
+            .cloned()
+            .unwrap_or_else(|| self.default_profile_obj().clone());
+        let cwd = if self.command.is_some() || profile.command.is_some() {
             None
         } else {
             self.tabs.get(self.active).and_then(|tab| tab.active_session().read(cx).cwd.clone())
         };
-        let session = self.spawn_session(cwd, window, cx);
+        let session = self.spawn_session(cwd, &profile, window, cx);
         let pane_id = self.alloc_pane_id();
-        self.tabs.push(Tab::single(pane_id, session.clone()));
+        self.tabs.push(Tab::single(pane_id, session.clone(), profile));
         self.active = self.tabs.len() - 1;
         self.observe_session(&session, cx);
+        self.sync_chrome_theme();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Open a new tab using the named profile (gpterm or imported iTerm2).
+    fn new_tab_with_profile(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.profile_by_name(name).cloned() else {
+            return;
+        };
+        self.clear_marked(window);
+        self.search = None;
+        let cwd = profile.default_directory.clone().or_else(|| {
+            self.tabs.get(self.active).and_then(|tab| tab.active_session().read(cx).cwd.clone())
+        });
+        let session = self.spawn_session(cwd, &profile, window, cx);
+        let pane_id = self.alloc_pane_id();
+        self.tabs.push(Tab::single(pane_id, session.clone(), profile));
+        self.active = self.tabs.len() - 1;
+        self.observe_session(&session, cx);
+        self.sync_chrome_theme();
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -627,6 +881,7 @@ impl AppView {
         tab.active_pane = pane_id;
         self.clear_marked(window);
         self.search = None;
+        self.sync_chrome_theme();
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -641,17 +896,19 @@ impl AppView {
         };
         let source = tab.active_session();
         let target = tab.active_pane;
+        let profile = tab.active_profile().clone();
         let cwd = source.read(cx).cwd.clone();
-        let session = self.spawn_session(cwd, window, cx);
+        let session = self.spawn_session(cwd, &profile, window, cx);
         let new_id = self.alloc_pane_id();
         let split_id = self.alloc_split_id();
         let tab = &mut self.tabs[self.active];
         if tab.root.split_leaf(target, new_id, dir, split_id) {
-            tab.panes.push(Pane { id: new_id, session: session.clone() });
+            tab.panes.push(Pane { id: new_id, session: session.clone(), profile });
             tab.active_pane = new_id;
             self.observe_session(&session, cx);
             self.clear_marked(window);
             self.search = None;
+            self.sync_chrome_theme();
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -677,6 +934,7 @@ impl AppView {
             tab.panes.is_empty()
         };
         self.pane_bounds.remove(&pane_id);
+        self.pane_metrics.remove(&pane_id);
         if empty {
             self.tabs.remove(tab_idx);
             if self.tabs.is_empty() {
@@ -685,6 +943,7 @@ impl AppView {
             }
             self.active = self.active.min(self.tabs.len() - 1);
         }
+        self.sync_chrome_theme();
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -702,6 +961,7 @@ impl AppView {
         tab.active_pane = next;
         self.clear_marked(window);
         self.search = None;
+        self.sync_chrome_theme();
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -741,6 +1001,7 @@ impl AppView {
             tab.active_pane = id;
             self.clear_marked(window);
             self.search = None;
+            self.sync_chrome_theme();
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -755,6 +1016,7 @@ impl AppView {
         let removed = self.tabs.remove(index);
         for pane in &removed.panes {
             self.pane_bounds.remove(&pane.id);
+            self.pane_metrics.remove(&pane.id);
         }
         if self.tabs.is_empty() {
             window.remove_window();
@@ -764,6 +1026,7 @@ impl AppView {
             self.active = self.active.saturating_sub(1);
         }
         self.active = self.active.min(self.tabs.len() - 1);
+        self.sync_chrome_theme();
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -773,6 +1036,7 @@ impl AppView {
             self.clear_marked(window);
             self.search = None;
             self.active = index;
+            self.sync_chrome_theme();
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -786,6 +1050,7 @@ impl AppView {
         self.clear_marked(window);
         self.search = None;
         self.active = ((self.active as isize + delta).rem_euclid(len)) as usize;
+        self.sync_chrome_theme();
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -1027,8 +1292,14 @@ impl AppView {
     }
 
     fn change_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.font_size_px = (self.font_size_px + delta).clamp(6.0, 48.0);
-        cx.notify();
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let active_pane = tab.active_pane;
+        if let Some(pane) = tab.panes.iter_mut().find(|p| p.id == active_pane) {
+            pane.profile.font_size = (pane.profile.font_size + delta).clamp(6.0, 48.0);
+            cx.notify();
+        }
     }
 
     fn jump_prompt(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -1084,7 +1355,13 @@ impl AppView {
         self.change_font_size(-1.0, cx);
     }
     fn act_reset(&mut self, _: &ResetFontSize, _window: &mut Window, cx: &mut Context<Self>) {
-        self.font_size_px = self.config.font_size;
+        let reset = self.default_profile_obj().font_size;
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            let active_pane = tab.active_pane;
+            if let Some(pane) = tab.panes.iter_mut().find(|p| p.id == active_pane) {
+                pane.profile.font_size = reset;
+            }
+        }
         cx.notify();
     }
     fn act_prev_tab(&mut self, _: &PreviousTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -1187,7 +1464,9 @@ impl AppView {
             return;
         }
 
-        let options = InputOptions { option_as_meta: self.config.option_as_meta };
+        let options = InputOptions {
+            option_as_meta: self.active_profile().map(|p| p.option_as_meta).unwrap_or(true),
+        };
         if let Some(session) = self.active_session(cx) {
             session.update(cx, |s, cx| {
                 s.handle_keystroke(ks, event.is_held, options);
@@ -1413,7 +1692,7 @@ impl AppView {
         }
         // Hovering the annotation marker in the right gutter shows its note.
         if event.pressed_button.is_none() {
-            let metrics = *self.metrics_store.borrow();
+            let metrics = self.pane_metrics_of(pane_id);
             let cell_h = f32::from(metrics.height);
             let mut new_hover = None;
             if cell_h > 0.0
@@ -1474,7 +1753,11 @@ impl AppView {
                 cx.notify();
             }
         });
-        if event.button == MouseButton::Left && self.config.copy_on_select {
+        let copy_on_select = self
+            .pane_profile(pane_id)
+            .map(|p| p.copy_on_select)
+            .unwrap_or(self.config.copy_on_select);
+        if event.button == MouseButton::Left && copy_on_select {
             if let Some(text) = session.read(cx).copy_selection() {
                 if !text.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1492,7 +1775,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let bounds = self.pane_bounds(pane_id);
-        let metrics = *self.metrics_store.borrow();
+        let metrics = self.pane_metrics_of(pane_id);
         let line_h = metrics.height;
         let dy = event.delta.pixel_delta(line_h).y;
         let mut lines = (f32::from(dy) / f32::from(line_h)).round() as i32;
@@ -1741,7 +2024,9 @@ impl AppView {
     fn render_context_menu(&mut self, window_bounds: Bounds<Pixels>, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.context_menu?;
         let max_x = f32::from(window_bounds.size.width) - 214.0;
-        let max_y = f32::from(window_bounds.size.height) - 270.0;
+        let extra_profiles = self.profiles.len().saturating_sub(1);
+        let menu_height = 26.0 * (7 + extra_profiles) as f32 + 48.0;
+        let max_y = f32::from(window_bounds.size.height) - menu_height;
         let menu_x = px(f32::from(menu.x).min(max_x.max(0.0)));
         let menu_y = px(f32::from(menu.y).min(max_y.max(0.0)));
         let theme = self.theme.clone();
@@ -1856,6 +2141,38 @@ impl AppView {
                     this.open_search(window, cx);
                 },
             )));
+        let profile_names: Vec<String> = self
+            .profiles
+            .iter()
+            .map(|p| p.name.clone())
+            .filter(|name| name != "default")
+            .collect();
+        let mut menu_el = menu_el;
+        if !profile_names.is_empty() {
+            menu_el = menu_el.child(sep());
+            for (idx, name) in profile_names.iter().enumerate() {
+                let label = format!("New Tab: {name}");
+                let name = name.clone();
+                menu_el = menu_el.child(
+                    div()
+                        .id(("ctx-profile", idx))
+                        .flex()
+                        .items_center()
+                        .h(px(26.0))
+                        .px_3()
+                        .text_sm()
+                        .text_color(text_color)
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover_bg))
+                        .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.context_menu = None;
+                            this.new_tab_with_profile(&name, window, cx);
+                        }))
+                        .child(label),
+                );
+            }
+        }
 
         let backdrop = div()
             .id("context-menu-backdrop")
@@ -2044,15 +2361,18 @@ impl AppView {
         let Some(session) = self.tabs.get(tab_index).and_then(|tab| tab.session(pane_id)) else {
             return div().into_any_element();
         };
+        let Some(profile) = self.tabs.get(tab_index).and_then(|tab| tab.profile_of(pane_id)) else {
+            return div().into_any_element();
+        };
         let is_active = self.active == tab_index
             && self
                 .tabs
                 .get(tab_index)
                 .is_some_and(|tab| tab.active_pane == pane_id);
-        let theme = self.theme.clone();
+        let theme = profile.theme.clone();
         let focus = self.focus_handle.clone();
-        let font_family = self.font_family.clone();
-        let fallbacks = self.fallbacks.clone();
+        let font_family = profile.font_family.clone();
+        let fallbacks = profile.fallbacks.clone();
         let preedit = if is_active
             && self.search.is_none()
             && self.marked_range.is_some()
@@ -2076,15 +2396,24 @@ impl AppView {
         } else {
             None
         };
-        let font_size = px(self.font_size_px);
-        let line_height = self.line_height;
-        let padding = self.config.padding;
+        let font_size = px(profile.font_size);
+        let line_height = profile.line_height;
+        let padding = profile.padding;
         let bounds_store = self
             .pane_bounds
             .entry(pane_id)
             .or_insert_with(|| Rc::new(RefCell::new(Bounds::default())))
             .clone();
-        let metrics_store = self.metrics_store.clone();
+        let metrics_store = self
+            .pane_metrics
+            .entry(pane_id)
+            .or_insert_with(|| Rc::new(RefCell::new(CellMetrics {
+                width: px(8.0),
+                height: px(16.0),
+                font_size,
+                scale: 2.0,
+            })))
+            .clone();
         let entity = cx.entity();
         let canvas_session = session.clone();
 
@@ -2448,12 +2777,14 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let bounds = self
-            .tabs
-            .get(self.active)
-            .map(|tab| self.pane_bounds(tab.active_pane))
-            .unwrap_or_default();
-        let metrics = *self.metrics_store.borrow();
+        let active_pane = self.tabs.get(self.active).map(|tab| tab.active_pane);
+        let bounds = active_pane.map(|id| self.pane_bounds(id)).unwrap_or_default();
+        let metrics = active_pane.map(|id| self.pane_metrics_of(id)).unwrap_or(CellMetrics {
+            width: px(8.0),
+            height: px(16.0),
+            font_size: px(13.0),
+            scale: 2.0,
+        });
         if bounds.size.width <= px(0.0) || self.tabs.is_empty() {
             return Some(element_bounds);
         }
@@ -2490,6 +2821,7 @@ impl EntityInputHandler for AppView {
 #[cfg(test)]
 mod tests {
     use super::{AppView, CliOptions, SplitDir};
+    use crate::config::Config;
     use crate::term::Progress;
     use crate::theme::Rgb;
     use rio_vt::event::ProgressState;
@@ -3094,7 +3426,7 @@ mod tests {
         vcx.run_until_parked();
 
         let bounds = view.read_with(&vcx, |view, _| view.pane_bounds(p0));
-        let metrics = view.read_with(&vcx, |view, _| *view.metrics_store.borrow());
+        let metrics = view.read_with(&vcx, |view, _| view.pane_metrics_of(p0));
         assert!(bounds.size.width > px(0.0), "pane bounds not laid out: {bounds:?}");
         let cell_pos = |col: usize, row: usize| {
             bounds.origin
@@ -3308,7 +3640,7 @@ mod tests {
         let (history, bounds, metrics) = view.read_with(&vcx, |view, cx| {
             let session = view.tabs[0].active_session();
             let session = session.read(cx);
-            (session.term.history_size(), view.pane_bounds(p0), *view.metrics_store.borrow())
+            (session.term.history_size(), view.pane_bounds(p0), view.pane_metrics_of(p0))
         });
         assert!(history > 20, "expected scrollback history, got {history}");
         let _ = metrics;
@@ -3488,6 +3820,101 @@ mod tests {
         let text = wait_for(&view, &mut vcx, "ReportVariable=");
         assert!(text.contains("ReportCellSize="), "screen was:\n{text}");
         assert!(text.contains("ReportVariable="), "screen was:\n{text}");
+    }
+
+    #[gpui::test]
+    async fn profiles_apply_per_tab_and_split(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::app::bind_keys(cx));
+        let config: Config = toml::from_str(
+            r#"
+            font_size = 13.0
+            [profiles.big]
+            font_size = 22.0
+            scrollback = 1234
+            option_as_meta = false
+            "#,
+        )
+        .unwrap();
+        let mut cli = test_cli();
+        cli.profile = Some("big".into());
+        let window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|cx| AppView::new_with_config(cli, config, window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let handle: gpui::AnyWindowHandle = window.into();
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        let view = window.root(&mut vcx).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        vcx.run_until_parked();
+        // Force a draw so pane metrics are computed.
+        vcx.simulate_mouse_move(point(px(1.0), px(1.0)), None, Modifiers::default());
+
+        // The first tab uses the requested profile.
+        let (name, size, meta) = view.read_with(&vcx, |view, _| {
+            let p = view.tabs[0].active_profile();
+            let pane = view.tabs[0].active_pane;
+            (p.name.clone(), p.font_size, view.pane_metrics_of(pane))
+        });
+        assert_eq!(name, "big");
+        assert_eq!(size, 22.0);
+        assert!(f32::from(meta.height) > 20.0, "big profile should have larger cells: {meta:?}");
+
+        // Typing works with the profile's font.
+        vcx.simulate_keystrokes("x");
+        let text = wait_for(&view, &mut vcx, "x");
+        assert!(text.contains("x"), "screen was:\n{text}");
+
+        // New tab with the default profile has smaller cells.
+        vcx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.new_tab_with_profile("default", window, cx));
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        vcx.simulate_mouse_move(point(px(1.0), px(1.0)), None, Modifiers::default());
+        let (name, size, meta) = view.read_with(&vcx, |view, _| {
+            let tab = &view.tabs[view.active];
+            let p = tab.active_profile();
+            (p.name.clone(), p.font_size, view.pane_metrics_of(tab.active_pane))
+        });
+        assert_eq!(name, "default");
+        assert_eq!(size, 13.0);
+        assert!(f32::from(meta.height) < 20.0, "default profile should have smaller cells: {meta:?}");
+
+        // Splitting inherits the active pane's profile.
+        vcx.simulate_keystrokes("cmd-d");
+        let (name, panes) = view.read_with(&vcx, |view, _| {
+            let tab = &view.tabs[view.active];
+            (tab.active_profile().name.clone(), tab.panes.len())
+        });
+        assert_eq!(panes, 2);
+        assert_eq!(name, "default");
+
+        // Switching to the "big" tab and splitting keeps the "big" profile.
+        vcx.simulate_keystrokes("cmd-1");
+        vcx.simulate_keystrokes("cmd-d");
+        let (name, size, panes) = view.read_with(&vcx, |view, _| {
+            let tab = &view.tabs[view.active];
+            let p = tab.active_profile();
+            (p.name.clone(), p.font_size, tab.panes.len())
+        });
+        assert_eq!(panes, 2);
+        assert_eq!(name, "big");
+        assert_eq!(size, 22.0);
+
+        // Cmd+= bumps the active pane's profile font size.
+        vcx.simulate_keystrokes("cmd-=");
+        let size = view.read_with(&vcx, |view, _| {
+            view.tabs[view.active].active_profile().font_size
+        });
+        assert_eq!(size, 23.0);
     }
 
     #[gpui::test]
