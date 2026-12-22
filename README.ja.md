@@ -18,6 +18,7 @@
 
 <p align="center">
   <a href="#主な機能">主な機能</a> •
+  <a href="#ベンチマーク">ベンチマーク</a> •
   <a href="#クイックスタート">クイックスタート</a> •
   <a href="#設定">設定</a> •
   <a href="#キーバインド">キーバインド</a> •
@@ -70,6 +71,27 @@ Zed の [GPUI](https://www.gpui.rs/) フレームワークをベースに、PTY 
 | Sixel / Kitty グラフィックス | `rio-vt` 経由でネイティブ描画 |
 
 </details>
+
+---
+
+## ベンチマーク
+
+実ウィンドウ上で DSR（`ESC[6n`）同期を使って、カーネルバッファへの書き込み完了ではなく **PTY 読み取り＋VT 処理の完了まで** を計測した結果です（Apple M5 Pro、ウォームアップ後 5 回の中央値）：
+
+| ワークロード | KiriTerm | iTerm2 | iTerm2 比 |
+|---|---:|---:|---:|
+| ASCII 大量出力（12万行 / 8.9 MB） | **50 ms** (178 MB/s) | 89 ms (101 MB/s) | **1.8× 高速** |
+| 24-bit Truecolor SGR（4万行 / 3.7 MB） | **20 ms** (186 MB/s) | 96 ms (38 MB/s) | **4.9× 高速** |
+| 複合 SGR 属性（2.5万行 / 2.3 MB） | **12 ms** (181 MB/s) | 106 ms (22 MB/s) | **8.5× 高速** |
+| 日本語 CJK ＋ 絵文字（4万行 / 3.9 MB） | **23 ms** (170 MB/s) | 388 ms (10 MB/s) | **16.9× 高速** |
+
+手元の環境で同じベンチマークを再現できます：
+
+```sh
+python3 scripts/bench.py compare --runs 5
+# 現在のターミナル単体で計測する場合：
+python3 scripts/bench.py run --runs 5
+```
 
 ---
 

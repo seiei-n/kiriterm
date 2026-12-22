@@ -18,6 +18,7 @@
 
 <p align="center">
   <a href="#features">Features</a> •
+  <a href="#benchmarks">Benchmarks</a> •
   <a href="#quick-start">Quick Start</a> •
   <a href="#configuration">Configuration</a> •
   <a href="#key-bindings">Key Bindings</a> •
@@ -70,6 +71,27 @@ Built on Zed's [GPUI](https://www.gpui.rs/) framework with batched PTY I/O, on-d
 | Sixel & Kitty Graphics | Rendered natively via `rio-vt` |
 
 </details>
+
+---
+
+## Benchmarks
+
+End-to-end throughput measured in real GUI windows using DSR (`ESC[6n`) synchronization so the timer covers full PTY ingestion and VT processing, not just kernel buffer writes (Apple M5 Pro, median of 5 runs after warmup):
+
+| Workload | KiriTerm | iTerm2 | vs iTerm2 |
+|---|---:|---:|---:|
+| ASCII flood (120k lines, 8.9 MB) | **50 ms** (178 MB/s) | 89 ms (101 MB/s) | **1.8× faster** |
+| 24-bit Truecolor SGR (40k lines, 3.7 MB) | **20 ms** (186 MB/s) | 96 ms (38 MB/s) | **4.9× faster** |
+| Mixed SGR Attributes (25k lines, 2.3 MB) | **12 ms** (181 MB/s) | 106 ms (22 MB/s) | **8.5× faster** |
+| Japanese CJK + Emoji (40k lines, 3.9 MB) | **23 ms** (170 MB/s) | 388 ms (10 MB/s) | **16.9× faster** |
+
+Reproduce on your own machine:
+
+```sh
+python3 scripts/bench.py compare --runs 5
+# Or benchmark only the current terminal:
+python3 scripts/bench.py run --runs 5
+```
 
 ---
 
