@@ -236,6 +236,8 @@ pub struct AppView {
     context_menu: Option<ContextMenuState>,
     /// (pane id, annotation index) under the pointer.
     hovered_annotation: Option<(usize, usize)>,
+    /// Pane whose scrollbar thumb is being dragged.
+    scrollbar_drag: Option<usize>,
     last_title: String,
     exited_check: bool,
 }
@@ -322,6 +324,7 @@ impl AppView {
             search: None,
             context_menu: None,
             hovered_annotation: None,
+            scrollbar_drag: None,
             last_title: String::new(),
             exited_check: false,
         }
@@ -504,6 +507,7 @@ impl AppView {
     fn clear_marked(&mut self, window: &mut Window) {
         self.context_menu = None;
         self.hovered_annotation = None;
+        self.scrollbar_drag = None;
         if self.marked_range.take().is_some() {
             self.marked_string.clear();
             window.notify_text_input_changed(&self.focus_handle);
@@ -1127,6 +1131,40 @@ impl AppView {
             .unwrap_or_default()
     }
 
+    fn scrollbar_hit(&self, pane_id: usize, pos: gpui::Point<Pixels>, cx: &App) -> bool {
+        let bounds = self.pane_bounds(pane_id);
+        if bounds.size.width <= px(0.0) {
+            return false;
+        }
+        let has_history = self
+            .session_by_id(pane_id)
+            .is_some_and(|s| s.read(cx).term.history_size() > 0);
+        has_history
+            && f32::from(pos.x) >= f32::from(bounds.right()) - 12.0
+            && pos.x <= bounds.right() + px(2.0)
+            && pos.y >= bounds.origin.y
+            && pos.y <= bounds.bottom()
+    }
+
+    /// Map a pointer y coordinate on the scrollbar track to a display offset.
+    fn scrollbar_offset_at(&self, pane_id: usize, y: f32, cx: &App) -> Option<usize> {
+        let bounds = self.pane_bounds(pane_id);
+        let session = self.session_by_id(pane_id)?;
+        let session = session.read(cx);
+        let history = session.term.history_size();
+        if history == 0 {
+            return None;
+        }
+        let visible = session.term.screen_lines() as f32;
+        let total = visible + history as f32;
+        let track_h = f32::from(bounds.size.height);
+        let thumb_h = (track_h * visible / total).clamp(track_h.min(24.0), track_h);
+        let top = f32::from(bounds.origin.y);
+        let frac = ((y - top - thumb_h / 2.0) / (track_h - thumb_h).max(1.0)).clamp(0.0, 1.0);
+        let offset = (history as f32 * (1.0 - frac)).round() as usize;
+        Some(offset)
+    }
+
     fn on_pane_mouse_down(
         &mut self,
         pane_id: usize,
@@ -1152,6 +1190,20 @@ impl AppView {
             && (!session.read(cx).mouse_reporting() || event.modifiers.shift)
         {
             self.context_menu = Some(ContextMenuState { x: event.position.x, y: event.position.y });
+            cx.notify();
+            return;
+        }
+        if event.button == MouseButton::Left
+            && self.scrollbar_hit(pane_id, event.position, cx)
+        {
+            self.scrollbar_drag = Some(pane_id);
+            if let Some(offset) = self.scrollbar_offset_at(pane_id, f32::from(event.position.y), cx)
+            {
+                session.update(cx, |s, cx| {
+                    s.set_scroll_offset(offset);
+                    cx.notify();
+                });
+            }
             cx.notify();
             return;
         }
@@ -1188,6 +1240,17 @@ impl AppView {
         let Some(session) = self.session_by_id(pane_id) else {
             return;
         };
+        if self.scrollbar_drag == Some(pane_id) && event.pressed_button.is_some() {
+            if let Some(offset) = self.scrollbar_offset_at(pane_id, f32::from(event.position.y), cx)
+            {
+                session.update(cx, |s, cx| {
+                    s.set_scroll_offset(offset);
+                    cx.notify();
+                });
+            }
+            cx.notify();
+            return;
+        }
         // Hovering the annotation marker in the right gutter shows its note.
         if event.pressed_button.is_none() {
             let metrics = *self.metrics_store.borrow();
@@ -1234,6 +1297,11 @@ impl AppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.scrollbar_drag == Some(pane_id) {
+            self.scrollbar_drag = None;
+            cx.notify();
+            return;
+        }
         let bounds = self.pane_bounds(pane_id);
         let Some(session) = self.session_by_id(pane_id) else {
             return;
@@ -2931,6 +2999,74 @@ mod tests {
             view.tabs[0].active_session().read(cx).open_annotation
         });
         assert_eq!(open, None);
+    }
+
+    #[gpui::test]
+    async fn scrollbar_drag_scrolls_history(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::app::bind_keys(cx));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        vcx.run_until_parked();
+
+        let p0 = view.read_with(&vcx, |view, _| view.tabs[0].active_pane);
+        vcx.update(|_, cx| {
+            let session = view.read(cx).tabs[0].active_session();
+            session.update(cx, |session, cx| {
+                for i in 0..120 {
+                    session.feed(format!("history line {i}\r\n").as_bytes(), cx);
+                }
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+
+        let (history, bounds, metrics) = view.read_with(&vcx, |view, cx| {
+            let session = view.tabs[0].active_session();
+            let session = session.read(cx);
+            (session.term.history_size(), view.pane_bounds(p0), *view.metrics_store.borrow())
+        });
+        assert!(history > 20, "expected scrollback history, got {history}");
+        let _ = metrics;
+
+        // Press near the top of the scrollbar track: jumps to the top.
+        let top_pos = bounds.origin
+            + gpui::point(bounds.size.width - px(4.0), px(2.0));
+        vcx.simulate_mouse_down(top_pos, MouseButton::Left, Modifiers::default());
+        let offset_top = view.read_with(&vcx, |view, cx| {
+            view.tabs[0].active_session().read(cx).term.display_offset()
+        });
+        assert!(
+            offset_top + 2 >= history,
+            "clicking the top of the scrollbar should show the top of history (offset {offset_top}, history {history})"
+        );
+        assert!(view.read_with(&vcx, |view, _| view.scrollbar_drag == Some(p0)));
+
+        // Drag to the bottom: returns to the live screen.
+        let bottom_pos = bounds.origin
+            + gpui::point(bounds.size.width - px(4.0), bounds.size.height - px(2.0));
+        vcx.simulate_mouse_move(bottom_pos, Some(MouseButton::Left), Modifiers::default());
+        let offset_bottom = view.read_with(&vcx, |view, cx| {
+            view.tabs[0].active_session().read(cx).term.display_offset()
+        });
+        assert!(
+            offset_bottom <= 1,
+            "dragging to the bottom should show the live screen (offset {offset_bottom})"
+        );
+
+        vcx.simulate_mouse_up(bottom_pos, MouseButton::Left, Modifiers::default());
+        assert!(view.read_with(&vcx, |view, _| view.scrollbar_drag.is_none()));
     }
 
     #[gpui::test]

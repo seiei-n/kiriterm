@@ -813,6 +813,17 @@ impl TerminalSession {
         Ok(matches)
     }
 
+    /// Set the scrollback display offset (0 = bottom/live screen,
+    /// history_size = top of scrollback).
+    pub fn set_scroll_offset(&mut self, offset: usize) {
+        let history = self.term.history_size();
+        let target = offset.min(history) as i32;
+        let current = self.term.display_offset() as i32;
+        if target != current {
+            self.term.scroll_display(Scroll::Delta(target - current));
+        }
+    }
+
     /// Scroll the viewport so that the given absolute line is visible.
     pub fn scroll_to_abs_line(&mut self, abs_line: i64) {
         let base = self.term.lines_evicted() as i64 + self.term.history_size() as i64;

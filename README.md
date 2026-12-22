@@ -25,7 +25,7 @@ GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロ
 - 24-bit トゥルーカラー / 256 色 / ANSI 16 色、bold・italic・underline・strikethrough・inverse・dim・hidden
 - 全角文字 (CJK)・絵文字・結合文字・ゼロ幅文字
 - **Nerd Font アイコンの自動フォールバック**（インストール済み Nerd Font を検出。Mono 版を優先）＋ 絵文字・CJK フォールバック
-- スクロールバック (デフォルト 10,000 行)、スクロールバック表示、スクロールバー
+- スクロールバック (デフォルト 10,000 行)、スクロールバック表示、スクロールバーのクリック／ドラッグで履歴移動
 - マウス選択（クリック / ダブルクリック単語 / トリプルクリック行 / Option+Ctrl ブロック選択）
 - **選択時の自動コピー**（`copy_on_select = true`、デフォルト有効）
 - **カーソル点滅**（`cursor_blink = true`、入力・出力でリセット。非フォーカス時は枠線表示）
@@ -79,9 +79,20 @@ cargo run -- --command /bin/bash script.sh
 cargo run -- -d ~/src              # 作業ディレクトリを指定
 
 cargo test                         # ユニットテスト (OSC パーサ / .itermcolors / キーエンコード等)
-scripts/bundle.sh release          # target/gpterm.app を生成 (ad-hoc 署名)
+scripts/bundle.sh release          # target/gpterm.app を生成 (アイコン同梱、デフォルト ad-hoc 署名)
 open target/gpterm.app
+cp -R target/gpterm.app /Applications/   # /Applications へ配置
 ```
+
+### 署名・公証（配布する場合）
+```sh
+# Developer ID Application 証明書で署名 + notarization + staple
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+NOTARY_PROFILE="gpterm-notary" \
+scripts/release.sh
+```
+`NOTARY_PROFILE` は事前に `xcrun notarytool store-credentials <profile> --apple-id ... --team-id ... --password ...` で作成します。
+証明書がない場合は ad-hoc 署名のままビルドされ、ローカル利用に限定されます。
 
 ### コマンドラインオプション
 ```
@@ -157,7 +168,9 @@ src/
     input.rs          GPUI Keystroke → xterm / iTerm2 / Kitty キーエンコード
     render.rs         GPUI 描画（セル、テキスト、カーソル、画像、マーク、スクロールバー）
 shell-integration/    zsh / bash / fish 用スクリプト
-scripts/bundle.sh     gpterm.app 生成
+scripts/bundle.sh     gpterm.app 生成（アイコン・Info.plist・署名）
+scripts/release.sh    release ビルド＋署名＋任意で公証
+assets/               アプリアイコン (icon-1024.png / AppIcon.icns)
 ```
 
 ### 仕組みのポイント
@@ -176,10 +189,10 @@ scripts/bundle.sh     gpterm.app 生成
   CSI u でエンコードします。
 
 ## テスト
-`cargo test` で 37 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
+`cargo test` で 38 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
 `.itermcolors` パース、設定パース、キーエンコード（iTerm2 キーマップ / Kitty プロトコル）、シェル統合スクリプトに加え、
 GPUI のテストウィンドウ上で実際にキー入力をシミュレートして PTY への入力・エコー・タブ操作・IME の未確定/確定・
 ブラケットペースト、特殊キー（Cmd+←/→、Option+←、Ctrl+Space、矢印、Shift+Tab、Backspace、UTF-8）の
 PTY 到達、検索（ヒストリ全体のマッチ・スクロール・前後移動・無効な正規表現・IME 検索）を検証する
 E2E テスト、分割ペイン（作成・入力の振り分け・フォーカス移動・閉じる・終了ペインの自動除去）、
-選択時自動コピー、右クリックメニュー、カーソル点滅、`CopyToClipboard`/`EndCopy`、注釈を含みます。
+選択時自動コピー、右クリックメニュー、カーソル点滅、`CopyToClipboard`/`EndCopy`、注釈、スクロールバードラッグを含みます。
