@@ -86,6 +86,14 @@ pub enum MarkKind {
     User,
 }
 
+/// Command lifecycle status derived from OSC 133 shell integration marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabStatus {
+    Running,
+    Success,
+    Error(i32),
+}
+
 /// Progress reported by a program through OSC 9;4.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Progress {
@@ -136,6 +144,8 @@ pub struct SpawnOptions {
     pub cursor_blink: bool,
     /// Initial badge text (from a profile).
     pub badge: Option<String>,
+    /// Auto-notify when a background command finishes after >= N seconds (0 = off).
+    pub notify_after_secs: u64,
 }
 
 struct PtyParts {
@@ -261,6 +271,9 @@ pub struct TerminalSession {
     pub bell_count: u64,
     pub attention: bool,
     pub last_notification: Option<(String, String)>,
+    pub tab_status: Option<TabStatus>,
+    pub command_started_at: Option<std::time::Instant>,
+    pub notify_after_secs: u64,
     pub theme: Theme,
     pub cursor_blink: bool,
     pub blink_on: bool,
@@ -330,6 +343,9 @@ impl TerminalSession {
             bell_count: 0,
             attention: false,
             last_notification: None,
+            tab_status: None,
+            command_started_at: None,
+            notify_after_secs: opts.notify_after_secs,
             theme: opts.theme.clone(),
             cursor_blink: opts.cursor_blink,
             blink_on: true,
@@ -477,6 +493,9 @@ impl TerminalSession {
             bell_count: 0,
             attention: false,
             last_notification: None,
+            tab_status: None,
+            command_started_at: None,
+            notify_after_secs: 0,
             theme,
             cursor_blink,
             blink_on: true,
@@ -496,6 +515,14 @@ impl TerminalSession {
         let mut session = session;
         session.sync_blink_task(cx);
         session
+    }
+
+    /// Clear completed command status dots (Success / Error) once the user
+    /// views the tab, while preserving a `Running` indicator.
+    pub fn clear_completed_status(&mut self) {
+        if !matches!(self.tab_status, Some(TabStatus::Running)) {
+            self.tab_status = None;
+        }
     }
 
     /// Enable or disable cursor blinking on this session, starting or stopping
@@ -844,10 +871,42 @@ impl TerminalSession {
             }
             Iterm2Event::Prompt(kind) => match kind {
                 PromptKind::PromptStart => self.push_mark(MarkKind::Prompt),
-                PromptKind::CommandStart => self.push_mark(MarkKind::Command),
+                PromptKind::CommandStart => {
+                    self.push_mark(MarkKind::Command);
+                    self.command_started_at = Some(std::time::Instant::now());
+                    self.tab_status = Some(TabStatus::Running);
+                }
                 PromptKind::CommandEnd(code) => {
                     if code.is_some() {
                         self.last_exit_code = code;
+                    }
+                    let exit = code.unwrap_or(0);
+                    self.tab_status = Some(if exit == 0 {
+                        TabStatus::Success
+                    } else {
+                        TabStatus::Error(exit)
+                    });
+                    if let Some(started) = self.command_started_at.take() {
+                        let elapsed = started.elapsed();
+                        if !self.blink_active
+                            && self.notify_after_secs > 0
+                            && elapsed >= std::time::Duration::from_secs(self.notify_after_secs)
+                        {
+                            self.attention = true;
+                            let title = if exit == 0 {
+                                "Command finished".to_string()
+                            } else {
+                                format!("Command failed (exit {exit})")
+                            };
+                            let body = format!(
+                                "{} ({}s)",
+                                self.display_title(),
+                                elapsed.as_secs()
+                            );
+                            self.last_notification = Some((title.clone(), body.clone()));
+                            crate::macos::request_attention(crate::iterm2::Attention::Once);
+                            crate::macos::send_notification(&title, &body);
+                        }
                     }
                 }
                 PromptKind::PromptEnd => {}

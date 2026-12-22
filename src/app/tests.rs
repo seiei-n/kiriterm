@@ -1775,3 +1775,148 @@ async fn session_snapshot_and_restore_preserves_tabs_splits_and_cwds(cx: &mut Te
     assert_eq!(cwds[1], Some(std::path::PathBuf::from("/usr")));
     assert_eq!(cwds[2], Some(std::path::PathBuf::from("/var")));
 }
+
+#[gpui::test]
+async fn command_palette_filters_and_executes_actions(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cx.executor().allow_parking();
+    cx.update(|cx| crate::app::bind_keys(cx));
+    let window = cx
+        .update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                view.update(cx, |view, cx| view.start(window, cx));
+                view
+            })
+        })
+        .await
+        .unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let view = window.root(&mut vcx).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    vcx.run_until_parked();
+
+    // Open Command Palette via Cmd+Shift+P.
+    vcx.simulate_keystrokes("cmd-shift-p");
+    assert!(view.read_with(&vcx, |view, _| view.palette.is_some()));
+
+    // Filter to "split vert" and press Enter -> splits the active pane.
+    vcx.simulate_keystrokes("s p l i t space v e r t enter");
+    assert!(view.read_with(&vcx, |view, _| view.palette.is_none()));
+    assert_eq!(view.read_with(&vcx, |view, _| view.tabs[0].panes.len()), 2);
+
+    // Use Command Palette to toggle pane zoom.
+    vcx.simulate_keystrokes("cmd-shift-p");
+    vcx.simulate_keystrokes("z o o m enter");
+    assert!(view.read_with(&vcx, |view, _| view.tabs[0].zoomed));
+
+    // Escape closes the palette without executing.
+    vcx.simulate_keystrokes("cmd-shift-p");
+    assert!(view.read_with(&vcx, |view, _| view.palette.is_some()));
+    vcx.simulate_keystrokes("escape");
+    assert!(view.read_with(&vcx, |view, _| view.palette.is_none()));
+}
+
+#[gpui::test]
+async fn pane_zoom_toggles_and_resets_on_pane_switch(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cx.executor().allow_parking();
+    cx.update(|cx| crate::app::bind_keys(cx));
+    let window = cx
+        .update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                view.update(cx, |view, cx| view.start(window, cx));
+                view
+            })
+        })
+        .await
+        .unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let view = window.root(&mut vcx).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    vcx.run_until_parked();
+
+    // Single pane cannot zoom.
+    vcx.simulate_keystrokes("cmd-shift-enter");
+    assert!(!view.read_with(&vcx, |view, _| view.tabs[0].zoomed));
+
+    // Split and toggle zoom with Cmd+Shift+Enter.
+    vcx.simulate_keystrokes("cmd-d");
+    vcx.simulate_keystrokes("cmd-shift-enter");
+    assert!(view.read_with(&vcx, |view, _| view.tabs[0].zoomed));
+
+    // Switching panes automatically unzooms.
+    vcx.simulate_keystrokes("cmd-[");
+    assert!(!view.read_with(&vcx, |view, _| view.tabs[0].zoomed));
+}
+
+#[gpui::test]
+async fn osc133_tab_status_and_long_command_auto_notification(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cx.executor().allow_parking();
+    cx.update(|cx| crate::app::bind_keys(cx));
+    let window = cx
+        .update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                view.update(cx, |view, cx| view.start(window, cx));
+                view
+            })
+        })
+        .await
+        .unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let view = window.root(&mut vcx).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    vcx.run_until_parked();
+
+    // Open a 2nd tab so Tab 0 is in the background.
+    vcx.simulate_keystrokes("cmd-t");
+
+    // Start a command in background Tab 0 and simulate 15 seconds elapsed.
+    vcx.update(|_, cx| {
+        let s0 = view.read(cx).tabs[0].active_session();
+        s0.update(cx, |s, cx| {
+            s.feed(b"\x1b]133;C\x07", cx);
+            assert_eq!(s.tab_status, Some(crate::term::TabStatus::Running));
+            s.command_started_at = Some(std::time::Instant::now() - Duration::from_secs(15));
+            s.feed(b"\x1b]133;D;2\x07", cx);
+            cx.notify();
+        });
+    });
+    vcx.run_until_parked();
+
+    let (status, attention, notif) = view.read_with(&vcx, |view, cx| {
+        let s0 = view.tabs[0].active_session();
+        let s0 = s0.read(cx);
+        (s0.tab_status, s0.attention, s0.last_notification.clone())
+    });
+    assert_eq!(status, Some(crate::term::TabStatus::Error(2)));
+    assert!(attention, "long background command should raise attention");
+    let (title, _) = notif.expect("long background command should notify");
+    assert!(title.contains("failed") && title.contains("2"), "title was: {title}");
+
+    // Switching to Tab 0 clears attention and the completed status dot.
+    vcx.simulate_keystrokes("cmd-1");
+    let (status, attention) = view.read_with(&vcx, |view, cx| {
+        let s0 = view.tabs[0].active_session();
+        let s0 = s0.read(cx);
+        (s0.tab_status, s0.attention)
+    });
+    assert_eq!(status, None);
+    assert!(!attention);
+}
+
+#[test]
+fn shell_escape_path_handles_spaces_and_quotes() {
+    assert_eq!(super::shell_escape_path("/tmp/foo.txt"), "/tmp/foo.txt");
+    assert_eq!(
+        super::shell_escape_path("/Users/me/My File.png"),
+        "'/Users/me/My File.png'"
+    );
+    assert_eq!(
+        super::shell_escape_path("/tmp/it's here.txt"),
+        "'/tmp/it'\\''s here.txt'"
+    );
+}

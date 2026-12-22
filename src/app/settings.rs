@@ -96,6 +96,7 @@ impl AppView {
                     pane.session.update(cx, |session, cx| {
                         session.theme = profile.theme.clone();
                         session.set_cursor_blink(profile.cursor_blink, cx);
+                        session.notify_after_secs = self.config.notify_after_secs;
                         cx.notify();
                     });
                 }
@@ -252,6 +253,33 @@ impl AppView {
 
     pub(super) fn toggle_auto_check_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.config.auto_check_updates = !self.config.auto_check_updates;
+        self.apply_config_change(window, cx);
+    }
+
+    pub(super) fn step_inactive_pane_dim(
+        &mut self,
+        delta: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = (self.config.inactive_pane_dim + delta).clamp(0.0, 0.6);
+        self.config.inactive_pane_dim = (value * 100.0).round() / 100.0;
+        self.apply_config_change(window, cx);
+    }
+
+    pub(super) fn cycle_notify_after_secs(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const CHOICES: [u64; 5] = [0, 5, 10, 30, 60];
+        let idx = CHOICES
+            .iter()
+            .position(|&v| v == self.config.notify_after_secs)
+            .unwrap_or(2) as isize;
+        let next = ((idx + delta).rem_euclid(CHOICES.len() as isize)) as usize;
+        self.config.notify_after_secs = CHOICES[next];
         self.apply_config_change(window, cx);
     }
 
@@ -673,6 +701,55 @@ impl AppView {
                 this.step_background_opacity(0.05, window, cx);
             }),
         );
+        let dim_dec = settings_button(
+            ("set-dec", 9),
+            "−",
+            btn_bg,
+            hover_bg,
+            text_color,
+            cx.listener(|this, _e: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.step_inactive_pane_dim(-0.05, window, cx);
+            }),
+        );
+        let dim_inc = settings_button(
+            ("set-inc", 9),
+            "+",
+            btn_bg,
+            hover_bg,
+            text_color,
+            cx.listener(|this, _e: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.step_inactive_pane_dim(0.05, window, cx);
+            }),
+        );
+        let notify_display = if self.config.notify_after_secs == 0 {
+            "Off".to_string()
+        } else {
+            format!("{}s", self.config.notify_after_secs)
+        };
+        let notify_dec = settings_button(
+            ("set-dec", 10),
+            "◀",
+            btn_bg,
+            hover_bg,
+            text_color,
+            cx.listener(|this, _e: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.cycle_notify_after_secs(-1, window, cx);
+            }),
+        );
+        let notify_inc = settings_button(
+            ("set-inc", 10),
+            "▶",
+            btn_bg,
+            hover_bg,
+            text_color,
+            cx.listener(|this, _e: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.cycle_notify_after_secs(1, window, cx);
+            }),
+        );
         let blur_btn = settings_button(
             ("set-toggle", 3),
             if blur_on { "On" } else { "Off" },
@@ -906,6 +983,22 @@ impl AppView {
                 ),
             ))
             .child(row("Blur", blur_btn.into_any_element()))
+            .child(row(
+                "Inactive pane dim",
+                stepper(
+                    format!("{:.0}%", self.config.inactive_pane_dim * 100.0),
+                    dim_dec.into_any_element(),
+                    dim_inc.into_any_element(),
+                ),
+            ))
+            .child(row(
+                "Notify long cmds",
+                stepper(
+                    notify_display,
+                    notify_dec.into_any_element(),
+                    notify_inc.into_any_element(),
+                ),
+            ))
             .child(row("Cursor blink", blink_btn.into_any_element()))
             .child(row("Copy on select", copy_btn.into_any_element()))
             .child(row("Option as Meta", meta_btn.into_any_element()))

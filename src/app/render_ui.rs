@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::*;
 
-use crate::term::{self, CellMetrics, render};
+use crate::term::{self, CellMetrics, TabStatus, render};
 use crate::theme::Rgb;
 use super::layout::{LayoutNode, SplitDir};
 use super::AppView;
@@ -21,40 +21,66 @@ pub(super) struct ContextMenuState {
 impl AppView {
     pub(super) fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
-        let tabs: Vec<(String, bool, Option<crate::term::Progress>, Option<Rgb>, bool)> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(i, tab)| {
-                let session = tab.active_session();
-                let session = session.read(cx);
-                let mut title = session.display_title();
-                if tab.panes.len() > 1 {
-                    title = format!("{title} ({})", tab.panes.len());
-                }
-                let attention = tab.panes.iter().any(|p| p.session.read(cx).attention);
-                (
-                    title,
-                    i == self.active,
-                    session.progress,
-                    session.tab_color,
-                    attention && i != self.active,
-                )
-            })
-            .collect();
+        let tabs: Vec<(String, bool, Option<crate::term::Progress>, Option<Rgb>, Option<Rgb>)> =
+            self.tabs
+                .iter()
+                .enumerate()
+                .map(|(i, tab)| {
+                    let session = tab.active_session();
+                    let session = session.read(cx);
+                    let mut title = session.display_title();
+                    if tab.panes.len() > 1 {
+                        if tab.zoomed {
+                            title = format!("{title} ({} · ZOOM)", tab.panes.len());
+                        } else {
+                            title = format!("{title} ({})", tab.panes.len());
+                        }
+                    }
+                    let is_active = i == self.active;
+                    let any_attention = tab.panes.iter().any(|p| p.session.read(cx).attention);
+                    let any_running = tab
+                        .panes
+                        .iter()
+                        .any(|p| matches!(p.session.read(cx).tab_status, Some(TabStatus::Running)));
+                    let any_error = tab
+                        .panes
+                        .iter()
+                        .any(|p| matches!(p.session.read(cx).tab_status, Some(TabStatus::Error(_))));
+                    let any_success = tab
+                        .panes
+                        .iter()
+                        .any(|p| matches!(p.session.read(cx).tab_status, Some(TabStatus::Success)));
 
+                    let dot_color = if !is_active && any_error {
+                        Some(theme.ansi[1]) // red: background command failed
+                    } else if !is_active && any_attention {
+                        Some(theme.ansi[3]) // amber: attention / notification
+                    } else if any_running {
+                        Some(theme.mark_prompt) // blue: command currently running
+                    } else if !is_active && any_success {
+                        Some(theme.ansi[2]) // green: background command succeeded
+                    } else {
+                        None
+                    };
+                    (title, is_active, session.progress, session.tab_color, dot_color)
+                })
+                .collect();
+
+        // Unified macOS titlebar: clear the traffic-light buttons on the left
+        // and turn the trailing empty space into a native window drag region.
         let mut bar = div()
             .id("tab-bar")
             .flex()
             .flex_row()
             .items_center()
-            .h(px(32.0))
+            .h(px(38.0))
+            .pl(px(78.0))
             .w_full()
             .flex_none()
             .bg(rgb(theme.tab_bar_background.to_hex()))
             .text_sm();
 
-        for (i, (title, active, progress, tab_color, attention)) in tabs.into_iter().enumerate() {
+        for (i, (title, active, progress, tab_color, dot_color)) in tabs.into_iter().enumerate() {
             let bg = tab_color.unwrap_or(if active {
                 theme.tab_active_background
             } else {
@@ -108,13 +134,13 @@ impl AppView {
                 .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
                     this.select_tab(i, window, cx);
                 }));
-            if attention {
+            if let Some(dot) = dot_color {
                 tab = tab.child(
                     div()
                         .w(px(6.0))
                         .h(px(6.0))
                         .rounded_full()
-                        .bg(rgb(theme.ansi[3].to_hex())),
+                        .bg(rgb(dot.to_hex())),
                 );
             }
             tab = tab
@@ -155,9 +181,17 @@ impl AppView {
                 .child("+"),
         );
 
+        // Draggable unified titlebar spacer.
+        bar = bar.child(
+            div()
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
+        );
+
         if let crate::updater::UpdateStatus::Available(rel) = &self.update_status {
             let label = format!("Update v{}", rel.version);
-            bar = bar.child(div().flex_1()).child(
+            bar = bar.child(
                 div()
                     .id("update-pill")
                     .mr_2()
@@ -374,10 +408,18 @@ impl AppView {
 
     pub(super) fn render_terminal(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let tab_index = self.active.min(self.tabs.len().saturating_sub(1));
-        let Some(root) = self.tabs.get(tab_index).map(|tab| tab.root.clone()) else {
+        let Some((root, zoomed, active_pane, pane_count)) = self
+            .tabs
+            .get(tab_index)
+            .map(|tab| (tab.root.clone(), tab.zoomed, tab.active_pane, tab.panes.len()))
+        else {
             return div().flex_1().into_any_element();
         };
-        let layout = self.render_layout(&root, tab_index, cx);
+        let layout = if zoomed && pane_count > 1 {
+            self.render_pane(tab_index, active_pane, cx)
+        } else {
+            self.render_layout(&root, tab_index, cx)
+        };
         div()
             .flex()
             .flex_col()
@@ -551,6 +593,12 @@ impl AppView {
                 .tabs
                 .get(tab_index)
                 .is_some_and(|tab| tab.active_pane == pane_id);
+        let inactive_dim = self
+            .tabs
+            .get(tab_index)
+            .filter(|tab| !is_active && tab.panes.len() > 1 && !tab.zoomed)
+            .map(|_| self.config.inactive_pane_dim.clamp(0.0, 0.6))
+            .unwrap_or(0.0);
         let tmux_pane_dims = if is_tmux_tab {
             self.tmux
                 .as_ref()
@@ -663,6 +711,7 @@ impl AppView {
                         overlay,
                         hovered_annotation,
                         background_alpha,
+                        inactive_dim,
                         focused,
                         window,
                         cx,
@@ -749,6 +798,9 @@ impl AppView {
             )
             .on_scroll(cx.listener(move |this, event: &ScrollEvent, window, cx| {
                 this.on_pane_scroll(pane_id, event, window, cx);
+            }))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.drop_paths_to_pane(pane_id, paths, window, cx);
             }))
             .child(canvas.size_full())
             .into_any_element()

@@ -1,6 +1,7 @@
 //! Root GPUI view: tab bar, active terminal, keybindings and IME plumbing.
 
 mod layout;
+mod palette;
 mod profile;
 mod render_ui;
 mod search;
@@ -30,12 +31,13 @@ use crate::term::{self, CellMetrics, SpawnOptions, TerminalSession};
 use crate::theme::Theme;
 use crate::{
     ClearBuffer, ClosePane, CloseTab, Copy, DecreaseFontSize, Find, IncreaseFontSize, NewTab,
-    NewWindow, NextPane, NextTab, OpenSettings, Paste, PreviousPane, PreviousTab, ResetFontSize,
-    SplitDown, SplitRight,
+    NewWindow, NextPane, NextTab, OpenCommandPalette, OpenSettings, Paste, PreviousPane,
+    PreviousTab, ResetFontSize, SplitDown, SplitRight, ZoomPane,
 };
 use crate::updater::UpdateStatus;
 
 use layout::{DividerDrag, FocusDir, LayoutNode, Pane, SplitDir, Tab};
+use palette::PaletteUi;
 use profile::{
     Profile, build_font_choices, build_hotkey_choices, build_profiles, build_theme_choices,
 };
@@ -197,11 +199,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-[", PreviousTab, None),
         KeyBinding::new("cmd-shift-]", NextTab, None),
         KeyBinding::new("cmd-f", Find, None),
+        KeyBinding::new("cmd-shift-p", OpenCommandPalette, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-w", ClosePane, None),
         KeyBinding::new("cmd-shift-w", CloseTab, None),
         KeyBinding::new("cmd-d", SplitRight, None),
         KeyBinding::new("cmd-shift-d", SplitDown, None),
+        KeyBinding::new("cmd-shift-enter", ZoomPane, None),
         KeyBinding::new("cmd-[", PreviousPane, None),
         KeyBinding::new("cmd-]", NextPane, None),
     ]);
@@ -228,6 +232,7 @@ pub struct AppView {
     marked_range: Option<Range<usize>>,
     marked_string: String,
     search: Option<SearchUi>,
+    palette: Option<PaletteUi>,
     context_menu: Option<ContextMenuState>,
     /// (pane id, annotation index) under the pointer.
     hovered_annotation: Option<(usize, usize)>,
@@ -366,6 +371,7 @@ impl AppView {
             marked_range: None,
             marked_string: String::new(),
             search: None,
+            palette: None,
             context_menu: None,
             hovered_annotation: None,
             scrollbar_drag: None,
@@ -440,8 +446,11 @@ impl AppView {
                     self.window_focused && is_active_tab && pane.id == tab.active_pane;
                 pane.session.update(cx, |s, cx| {
                     s.set_blink_active(active_and_focused, cx);
-                    if active_and_focused && s.attention {
-                        s.attention = false;
+                    if active_and_focused {
+                        if s.attention {
+                            s.attention = false;
+                        }
+                        s.clear_completed_status();
                     }
                 });
             }
@@ -504,6 +513,7 @@ impl AppView {
                 panes,
                 active_pane,
                 tmux_window_id: None,
+                zoomed: false,
             });
         }
         if self.tabs.is_empty() {
@@ -883,6 +893,7 @@ impl AppView {
             theme: profile.theme.clone(),
             cursor_blink: profile.cursor_blink,
             badge: profile.badge.clone(),
+            notify_after_secs: self.config.notify_after_secs,
         };
         cx.new(|cx| TerminalSession::new(&opts, cx))
     }
@@ -964,6 +975,7 @@ impl AppView {
             return;
         }
         tab.active_pane = pane_id;
+        tab.zoomed = false;
         let is_tmux = tab.is_tmux();
         self.clear_marked(window);
         self.search = None;
@@ -1011,6 +1023,7 @@ impl AppView {
                 profile,
             });
             tab.active_pane = new_id;
+            tab.zoomed = false;
             self.observe_session(&session, cx);
             self.clear_marked(window);
             self.search = None;
@@ -1050,6 +1063,9 @@ impl AppView {
             if !tab.panes.is_empty() && !tab.panes.iter().any(|p| p.id == tab.active_pane) {
                 tab.active_pane = tab.panes[0].id;
             }
+            if tab.panes.len() <= 1 {
+                tab.zoomed = false;
+            }
             tab.panes.is_empty()
         };
         self.pane_bounds.remove(&pane_id);
@@ -1086,6 +1102,7 @@ impl AppView {
             .unwrap_or(0) as isize;
         let next = ids[((current + delta).rem_euclid(ids.len() as isize)) as usize];
         tab.active_pane = next;
+        tab.zoomed = false;
         let is_tmux = tab.is_tmux();
         self.clear_marked(window);
         self.search = None;
@@ -1133,6 +1150,7 @@ impl AppView {
         }
         if let Some((id, _)) = best {
             tab.active_pane = id;
+            tab.zoomed = false;
             let is_tmux = tab.is_tmux();
             self.clear_marked(window);
             self.search = None;
@@ -1208,6 +1226,46 @@ impl AppView {
         self.sync_active_blink(cx);
         if let Some(window_id) = self.tmux_window_id_for_tab(self.active) {
             self.tmux_send(&format!("select-window -t @{window_id}"));
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_zoom_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.panes.len() <= 1 {
+            tab.zoomed = false;
+            return;
+        }
+        tab.zoomed = !tab.zoomed;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(super) fn drop_paths_to_pane(
+        &mut self,
+        pane_id: usize,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.paths().is_empty() {
+            return;
+        }
+        let escaped: Vec<String> = paths
+            .paths()
+            .iter()
+            .map(|p| shell_escape_path(&p.to_string_lossy()))
+            .collect();
+        let text = format!("{} ", escaped.join(" "));
+        self.activate_pane(pane_id, window, cx);
+        if let Some(session) = self.session_by_id(pane_id) {
+            session.update(cx, |s, cx| {
+                s.write_bytes(text.as_bytes());
+                cx.notify();
+            });
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -1301,6 +1359,9 @@ impl AppView {
     fn act_split_down(&mut self, _: &SplitDown, window: &mut Window, cx: &mut Context<Self>) {
         self.split_active(SplitDir::Column, window, cx);
     }
+    fn act_zoom_pane(&mut self, _: &ZoomPane, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_zoom_pane(window, cx);
+    }
     fn act_prev_pane(&mut self, _: &PreviousPane, window: &mut Window, cx: &mut Context<Self>) {
         self.cycle_pane(-1, window, cx);
     }
@@ -1344,6 +1405,10 @@ impl AppView {
     // ------------------------------------------------------------------
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.handle_palette_key(event, _window, cx);
+            return;
+        }
         if self.settings_open {
             if event.keystroke.key == "escape" {
                 self.settings_open = false;
@@ -1407,7 +1472,8 @@ impl AppView {
             match (key, m.shift) {
                 ("n", false) | ("t", false) | ("w", _) | ("c", false) | ("v", false)
                 | ("k", false) | ("f", false) | ("d", _) | (",", false) | ("=", _)
-                | ("+", _) | ("-", false) | ("0", false) | ("[", _) | ("]", _) => {
+                | ("+", _) | ("-", false) | ("0", false) | ("[", _) | ("]", _)
+                | ("p", true) | ("enter", true) | ("return", true) => {
                     cx.stop_propagation();
                     return;
                 }
@@ -1809,6 +1875,7 @@ impl Render for AppView {
         let window_bounds = window.bounds();
         let context_menu = self.render_context_menu(window_bounds, cx);
         let settings = self.render_settings(cx);
+        let palette = self.render_command_palette(cx);
 
         div()
             .id("kiriterm-root")
@@ -1836,8 +1903,10 @@ impl Render for AppView {
             .on_action(cx.listener(Self::act_close_pane))
             .on_action(cx.listener(Self::act_split_right))
             .on_action(cx.listener(Self::act_split_down))
+            .on_action(cx.listener(Self::act_zoom_pane))
             .on_action(cx.listener(Self::act_prev_pane))
             .on_action(cx.listener(Self::act_next_pane))
+            .on_action(cx.listener(Self::act_open_palette))
             .on_action(cx.listener(Self::act_open_settings))
             .on_action(cx.listener(Self::act_check_for_updates))
             .child(tab_bar)
@@ -1854,6 +1923,7 @@ impl Render for AppView {
             )
             .children(context_menu)
             .children(settings)
+            .children(palette)
     }
 }
 
@@ -1943,7 +2013,12 @@ impl EntityInputHandler for AppView {
         self.marked_range = None;
         self.marked_string.clear();
         if !text.is_empty() {
-            if let Some(search) = self.search.as_mut() {
+            if let Some(palette) = self.palette.as_mut() {
+                let single_line: String =
+                    text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                palette.query.push_str(&single_line);
+                palette.selected = 0;
+            } else if let Some(search) = self.search.as_mut() {
                 let single_line: String =
                     text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
                 search.query.push_str(&single_line);
@@ -2028,4 +2103,16 @@ impl EntityInputHandler for AppView {
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         true
     }
+}
+
+/// POSIX-safe shell quoting for paths dropped from Finder.
+pub(super) fn shell_escape_path(path: &str) -> String {
+    if !path.is_empty()
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'+' | b':'))
+    {
+        return path.to_string();
+    }
+    format!("'{}'", path.replace('\'', "'\\''"))
 }

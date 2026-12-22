@@ -45,12 +45,15 @@ Built on Zed's [GPUI](https://www.gpui.rs/) framework with batched PTY I/O, on-d
 - **Inline graphics**: `OSC 1337` (single & multipart), Sixel, and Kitty graphics protocol
 
 ### Modern macOS Desktop Ergonomics
-- **Multiple windows (`Cmd+N`)**, tabs, and arbitrarily nested **split panes** with draggable dividers
+- **Unified macOS titlebar** with integrated tabs, live command status dots (running / succeeded / failed), and native window dragging
+- **Multiple windows (`Cmd+N`)**, tabs, **draggable split panes**, **pane zoom (`Cmd+Shift+Enter`)**, and **inactive pane dimming**
+- **Command Palette (`Cmd+Shift+P`)** — keyboard-first access to actions, open tabs, profiles, themes, and live toggles
+- **Finder drag & drop** — drop files onto any pane to insert shell-escaped paths directly into the terminal
 - **Automatic session restoration** — saves open windows, tabs, split layouts/ratios, profiles, and working directories across restarts (`restore_session = true`)
-- **Live GUI Settings (`Cmd+,`)** — tweak theme, font, opacity, blur, hotkey, and profiles with instant preview
+- **Live GUI Settings (`Cmd+,`)** — tweak theme, font, opacity, blur, inactive dim, notification threshold, hotkey, and profiles with instant preview
 - **Global hotkey window** (`alt+space`, etc.) to summon or hide KiriTerm from anywhere
 - **Scrollback regex search (`Cmd+F`)** with IME support, match counter, and auto-scroll
-- **Native macOS notifications** (`OSC 9` / `OSC 777`) and **Dock bounce + background tab indicator** (`RequestAttention`)
+- **Smart macOS notifications** — automatic notifications + Dock bounce when background commands run longer than `notify_after_secs` (via `OSC 133`), plus `OSC 9` / `OSC 777` and `RequestAttention`
 - **Built-in self-updater** — checks GitHub Releases automatically on launch (or via **KiriTerm → Check for Updates…**, Settings, or `kiriterm --update`), verifies code signature, swaps `KiriTerm.app` safely, and restarts
 
 <details>
@@ -182,6 +185,8 @@ profile = "default"              # Default profile (KiriTerm or iTerm2)
 hotkey = "alt+space"             # Global hotkey toggle (optional)
 background_opacity = 0.90        # 0.2..=1.0
 background_blur = true           # Frosted glass blur
+inactive_pane_dim = 0.22         # 0.0..=0.6 dimming on inactive split panes
+notify_after_secs = 10           # Auto-notify long background commands (0 = off)
 auto_check_updates = true        # Check GitHub Releases on launch
 restore_session = true           # Restore windows, tabs, splits & cwds on launch
 
@@ -224,6 +229,8 @@ default_directory = "~/src"
 | `Cmd+N` | New window |
 | `Cmd+T` | New tab |
 | `Cmd+D` / `Cmd+Shift+D` | Split pane vertically / horizontally |
+| `Cmd+Shift+Enter` | Toggle zoom on active split pane |
+| `Cmd+Shift+P` | Open Command Palette |
 | `Cmd+W` / `Cmd+Shift+W` | Close active pane / close tab |
 | `Cmd+Option+Arrow` | Move focus between panes directionally |
 | `Cmd+[` / `Cmd+]` | Previous / next pane |
@@ -253,7 +260,7 @@ default_directory = "~/src"
 ## Development & Architecture
 
 ```sh
-cargo test   # 62 unit, GPUI E2E, and live tmux integration tests
+cargo test   # 66 unit, GPUI E2E, and live tmux integration tests
 ```
 
 <details>
@@ -266,6 +273,7 @@ src/
   app/
     mod.rs             Root AppView, tabs/panes/input/IME, shared global hotkey
     layout.rs          Binary split-pane tree (LayoutNode), Tab, Pane
+    palette.rs         Command Palette (Cmd+Shift+P)
     profile.rs         Profile resolution & Nerd Font fallback detection
     tmux_ui.rs         tmux -CC integration (tab isolation & attach restore)
     search.rs          Scrollback regex search (Cmd+F)

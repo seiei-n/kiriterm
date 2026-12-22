@@ -29,6 +29,7 @@ actions!(
         ClosePane,
         SplitRight,
         SplitDown,
+        ZoomPane,
         PreviousPane,
         NextPane,
         Copy,
@@ -40,6 +41,7 @@ actions!(
         PreviousTab,
         NextTab,
         Find,
+        OpenCommandPalette,
         OpenSettings,
         CheckForUpdates,
         Quit,
@@ -59,8 +61,8 @@ pub fn open_saved_window(saved: SavedWindow, cli: CliOptions, cx: &mut App) {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
             title: Some("KiriTerm".into()),
-            appears_transparent: false,
-            traffic_light_position: None,
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(12.0), px(12.0))),
         }),
         ..Default::default()
     };
@@ -103,8 +105,8 @@ pub fn open_terminal_window(cli: CliOptions, cx: &mut App) {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
             title: Some("KiriTerm".into()),
-            appears_transparent: false,
-            traffic_light_position: None,
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(12.0), px(12.0))),
         }),
         ..Default::default()
     };
@@ -149,6 +151,8 @@ CONFIG:
 KEY BINDINGS (iTerm2-style defaults):
     Cmd+N                       New window
     Cmd+T / Cmd+W               New tab / close pane or tab
+    Cmd+Shift+P                 Command palette
+    Cmd+Shift+Enter             Toggle zoom on active split pane
     Cmd+Shift+[ / ]             Previous / next tab
     Cmd+1..9                    Select tab
     Cmd+C / Cmd+V               Copy / paste (bracketed paste aware)
@@ -353,6 +357,7 @@ fn main() {
                 MenuItem::separator(),
                 MenuItem::action("Split Vertically", SplitRight),
                 MenuItem::action("Split Horizontally", SplitDown),
+                MenuItem::action("Zoom Pane", ZoomPane),
                 MenuItem::separator(),
                 MenuItem::action("Previous Pane", PreviousPane),
                 MenuItem::action("Next Pane", NextPane),
@@ -366,6 +371,8 @@ fn main() {
                 MenuItem::action("Find…", Find),
             ]),
             Menu::new("View").items([
+                MenuItem::action("Command Palette…", OpenCommandPalette),
+                MenuItem::separator(),
                 MenuItem::action("Increase Font Size", IncreaseFontSize),
                 MenuItem::action("Decrease Font Size", DecreaseFontSize),
                 MenuItem::action("Reset Font Size", ResetFontSize),

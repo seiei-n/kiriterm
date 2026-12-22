@@ -95,6 +95,11 @@ pub struct Config {
     /// Restore previously open windows, tabs, split panes, and working
     /// directories on launch.
     pub restore_session: bool,
+    /// Dimming overlay alpha (0.0..=0.6) applied to inactive split panes.
+    pub inactive_pane_dim: f32,
+    /// Notify automatically when a command running in a background tab takes
+    /// at least this many seconds (0 disables auto-notification).
+    pub notify_after_secs: u64,
 }
 
 impl Default for Config {
@@ -121,6 +126,8 @@ impl Default for Config {
             background_blur: false,
             auto_check_updates: true,
             restore_session: true,
+            inactive_pane_dim: 0.22,
+            notify_after_secs: 10,
         }
     }
 }

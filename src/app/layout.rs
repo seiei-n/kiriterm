@@ -267,6 +267,8 @@ pub(super) struct Tab {
     pub(super) active_pane: usize,
     /// Present when this tab mirrors a tmux window in control mode.
     pub(super) tmux_window_id: Option<u32>,
+    /// When true, `active_pane` temporarily fills the entire tab viewport.
+    pub(super) zoomed: bool,
 }
 
 impl Tab {
@@ -276,6 +278,7 @@ impl Tab {
             panes: vec![Pane { id, session, profile }],
             active_pane: id,
             tmux_window_id: None,
+            zoomed: false,
         }
     }
 

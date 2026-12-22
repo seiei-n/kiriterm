@@ -45,12 +45,15 @@ Zed の [GPUI](https://www.gpui.rs/) フレームワークをベースに、PTY 
 - **インライン画像**: `OSC 1337`（単発 / マルチパート）、Sixel、Kitty グラフィックス
 
 ### モダンな macOS デスクトップ体験
-- **複数ウィンドウ (`Cmd+N`)**、タブ、**罫線ドラッグで比率変更できる分割ペイン**
+- **タイトルバー統合タブ** — 信号機ボタン横にタブバーを統合し、コマンド実行状態ドット（実行中・成功・失敗）とネイティブドラッグ移動に対応
+- **複数ウィンドウ (`Cmd+N`)**、タブ、**罫線ドラッグ対応の分割ペイン**、**ペインズーム (`Cmd+Shift+Enter`)**、**非アクティブペインのディミング**
+- **コマンドパレット (`Cmd+Shift+P`)** — アクション・タブ切替・プロファイル起動・テーマ切替・設定トグルをキーボードだけで即実行
+- **Finder ドラッグ＆ドロップ** — ファイルをペインへドロップしてシェルエスケープ済みパスをそのまま入力
 - **セッション自動復元** — 終了時のウィンドウ位置・タブ・分割構成/比率・プロファイル・作業ディレクトリを次回起動時に自動復元（`restore_session = true`）
-- **GUI 設定オーバーレイ (`Cmd+,`)** — テーマ・フォント・不透明度・ブラー・ホットキー・プロファイルを即座に反映
+- **GUI 設定オーバーレイ (`Cmd+,`)** — テーマ・フォント・不透明度・ブラー・非アクティブ暗転・通知閾値・ホットキー・プロファイルを即座に反映
 - **グローバルホットキーウィンドウ**（`alt+space` 等）でどこからでも表示／非表示をトグル
 - **スクロールバック正規表現検索 (`Cmd+F`)**（IME 対応・件数表示・自動スクロール）
-- **macOS ネイティブ通知**（`OSC 9` / `OSC 777`）と **Dock バウンス＋裏タブ通知ドット**（`RequestAttention`）
+- **長時間コマンド自動通知** — 裏タブで `notify_after_secs` 秒以上かかったコマンド完了時に自動通知＋Dock バウンス（`OSC 133` 連携）、さらに `OSC 9` / `OSC 777`・`RequestAttention` にも対応
 - **セルフアップデート機能** — 起動時に GitHub Releases を自動チェック（またはメニュー **KiriTerm → Check for Updates…**・設定画面・`kiriterm --update` から実行）、署名検証・安全な差し替え・自動再起動まで完結
 
 <details>
@@ -182,6 +185,8 @@ profile = "default"              # 既定プロファイル（KiriTerm / iTerm2 
 hotkey = "alt+space"             # グローバルホットキー（任意）
 background_opacity = 0.90        # 0.2〜1.0
 background_blur = true           # すりガラスブラー
+inactive_pane_dim = 0.22         # 非アクティブペインの暗転度 (0.0〜0.6)
+notify_after_secs = 10           # 裏タブの長時間コマンド完了自動通知の閾値秒 (0 = 無効)
 auto_check_updates = true        # 起動時に GitHub Releases の更新をチェック
 restore_session = true           # ウィンドウ・タブ・分割・作業ディレクトリを自動復元
 
@@ -224,6 +229,8 @@ default_directory = "~/src"
 | `Cmd+N` | 新規ウィンドウ |
 | `Cmd+T` | 新規タブ |
 | `Cmd+D` / `Cmd+Shift+D` | ペインを左右 / 上下に分割 |
+| `Cmd+Shift+Enter` | アクティブペインの一時最大化（ズーム）切替 |
+| `Cmd+Shift+P` | コマンドパレットを開く |
 | `Cmd+W` / `Cmd+Shift+W` | アクティブペインを閉じる / タブを閉じる |
 | `Cmd+Option+矢印` | 方向指定でペイン移動 |
 | `Cmd+[` / `Cmd+]` | 前 / 次のペイン |
@@ -253,7 +260,7 @@ default_directory = "~/src"
 ## 開発・構成
 
 ```sh
-cargo test   # ユニット・GPUI E2E・実 tmux 統合テスト（62 件）
+cargo test   # ユニット・GPUI E2E・実 tmux 統合テスト（66 件）
 ```
 
 <details>
@@ -266,6 +273,7 @@ src/
   app/
     mod.rs             ルートビュー（AppView、タブ/ペイン/入力/IME、共有ホットキー）
     layout.rs          分割レイアウトツリー（LayoutNode）・Tab・Pane
+    palette.rs         コマンドパレット（Cmd+Shift+P）
     profile.rs         プロファイル解決・Nerd Font フォールバック検出
     tmux_ui.rs         tmux -CC 統合（タブ分離・アタッチ時画面復元）
     search.rs          端末内正規表現検索（Cmd+F）

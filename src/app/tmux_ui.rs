@@ -524,6 +524,7 @@ impl AppView {
                 panes,
                 active_pane,
                 tmux_window_id: Some(window.id),
+                zoomed: false,
             });
             window_ids.push(window.id);
         }

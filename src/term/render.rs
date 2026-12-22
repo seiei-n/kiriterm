@@ -273,6 +273,7 @@ pub fn paint_terminal(
     search: Option<SearchOverlay<'_>>,
     hovered_annotation: Option<usize>,
     background_alpha: f32,
+    inactive_dim: f32,
     focused: bool,
     window: &mut Window,
     cx: &mut App,
@@ -738,6 +739,17 @@ pub fn paint_terminal(
     // iTerm2 badge.
     if let Some(badge) = session.badge.clone() {
         paint_badge(&badge, bounds, metrics, font_family, window, cx);
+    }
+
+    // Subtle dimming overlay on inactive split panes so focus stands out.
+    if inactive_dim > 0.001 {
+        let dim_color = Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 0.0,
+            a: inactive_dim.clamp(0.0, 0.75),
+        };
+        window.paint_quad(fill(bounds, dim_color));
     }
 }
 
