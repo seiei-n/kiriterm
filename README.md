@@ -40,10 +40,17 @@ GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロ
   - フォント（PostScript 名を CoreText でファミリ名に解決、サイズも反映）、配色（プロファイル内の色定義
     または `ColorPresets/<名前>.itermcolors`）、スクロールバック、Option キー設定、カーソル点滅、
     選択時コピー、バッジ、作業ディレクトリ、カスタムコマンドを反映
-  - iTerm2 の tmux コントロールモード (`tmux -CC ...`) は通常の `tmux ...` として実行
+  - iTerm2 の tmux コントロールモード (`tmux -CC ...`) は **tmux ネイティブ統合** として動作
   - `--profile <NAME>` で初期プロファイルを指定、`--list-profiles` で一覧表示、右クリックメニューの
     「New Tab: <プロファイル名>」からそのプロファイルで新規タブを開けます
   - 新しいタブ・分割ペインはアクティブなペインのプロファイルを引き継ぎます
+- **tmux ネイティブ統合 (`tmux -CC`)**：tmux の control mode を検出し、tmux のウィンドウをネイティブのタブ、
+  ペインをネイティブの分割ペインとしてミラー
+  - `%layout-change` を解析して分割構成・比率を同期、`%output` を各ペインの端末エミュレータへ供給
+  - キー入力・ペースト・IME は `send-keys -H` で tmux へ、`Cmd+T` は `new-window`、`Cmd+D` / `Cmd+Shift+D` は
+    `split-window -h/-v`、`Cmd+W` は `kill-pane` / `kill-window`、タブ・ペイン切替は `select-window` / `select-pane`
+  - ウィンドウサイズ変更は `refresh-client -C` で tmux に通知
+  - tmux 終了時は元のシェルに戻る（プロファイルのコマンドとして起動した場合はウィンドウを閉じる）
 - **ホットキーウィンドウ**：`hotkey = "alt+space"`（または `--hotkey "cmd+alt+g"`）でグローバルホットキーを登録。
   押すたびにウィンドウの表示／非表示をトグル（アクティブならアプリを隠し、非アクティブなら前面に呼び出す）
 - **分割ペイン**（Cmd+D で左右、Cmd+Shift+D で上下に分割。**罫線をドラッグして比率を変更**（8%〜92%）。Cmd+Option+矢印 / Cmd+[ ] でペイン間移動、Cmd+W でアクティブペインを閉じる。アクティブペインは枠線とカーソルで表示。シェルが終了したペインは自動で閉じて残りにフォーカス）
@@ -80,7 +87,8 @@ GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロ
 | iTerm2 公式シェル統合スクリプト | ✅ 出力する OSC 133 / 1337 を解釈 |
 
 ### 未対応（今後の余地）
-- tmux 統合、プロファイル / ホットキーウィンドウ
+- tmux ネイティブ統合は基本機能のみ（tmux のステータスバーやコピーモード UI のネイティブ化、既存セッションへ
+  アタッチした際の既存画面の再取得は未対応。必要なら `tmux new -A -s main` の代わりに新規セッションで確認を）
 
 ## ビルドと実行
 
@@ -198,6 +206,7 @@ src/
   iterm2.rs           OSC 1337 / OSC 133 / OSC 9 のストリーミングフィルタ（順序保持）
   iterm_profiles.rs   iTerm2 プロファイルのインポート（plist / DynamicProfiles / フォント解決）
   hotkey.rs           グローバルホットキー文字列のパース
+  tmux.rs             tmux control mode プロトコル・レイアウト文字列のパーサ
   shell_integration.rs 組み込みシェル統合スクリプトのインストールと zsh ブートストラップ
   term/
     mod.rs            セッション（PTY、rio-vt、イベント処理、マウス、キー入力、画像）
@@ -225,11 +234,12 @@ assets/               アプリアイコン (icon-1024.png / AppIcon.icns)
   CSI u でエンコードします。
 
 ## テスト
-`cargo test` で 46 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
+`cargo test` で 50 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
 `.itermcolors` パース、設定パース、キーエンコード（iTerm2 キーマップ / Kitty プロトコル）、シェル統合スクリプトに加え、
 GPUI のテストウィンドウ上で実際にキー入力をシミュレートして PTY への入力・エコー・タブ操作・IME の未確定/確定・
 ブラケットペースト、特殊キー（Cmd+←/→、Option+←、Ctrl+Space、矢印、Shift+Tab、Backspace、UTF-8）の
 PTY 到達、検索（ヒストリ全体のマッチ・スクロール・前後移動・無効な正規表現・IME 検索）を検証する
 E2E テスト、分割ペイン（作成・入力の振り分け・フォーカス移動・閉じる・終了ペインの自動除去）、
 選択時自動コピー、右クリックメニュー、カーソル点滅、`CopyToClipboard`/`EndCopy`、注釈、スクロールバードラッグ、分割罫線のドラッグリサイズ、`SetColors`・セルサイズ/変数レポート・進捗バー、プロファイルの適用と
-iTerm2 プロファイルのパース（plist / DynamicProfiles JSON）を含みます。
+iTerm2 プロファイルのパース（plist / DynamicProfiles JSON）、tmux control mode のプロトコル・レイアウト解析、
+実際の tmux を使ったウィンドウ／分割／入力／新規タブ／クローズの統合テストを含みます。

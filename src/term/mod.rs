@@ -28,6 +28,7 @@ use rio_vt::selection::{Selection, SelectionType};
 
 use crate::iterm2::{CAPABILITIES, Iterm2Event, Iterm2Filter, PromptKind, Segment};
 use crate::theme::{Rgb, Theme};
+use crate::tmux::{DCS_PREFIX, TmuxEvent, TmuxParser};
 
 #[derive(Clone, Copy, Debug)]
 pub struct CellMetrics {
@@ -249,6 +250,13 @@ pub struct TerminalSession {
     /// Progress bar from OSC 9;4.
     pub progress: Option<Progress>,
     pub cell_scale: f32,
+    /// When this session is a tmux pane: (tmux pane number, controller writer).
+    tmux_pane: Option<(u32, flume::Sender<Vec<u8>>)>,
+    /// When this session runs tmux in control mode (`tmux -CC`).
+    control_mode: bool,
+    tmux_parser: TmuxParser,
+    tmux_events: Vec<TmuxEvent>,
+    probe_buf: Vec<u8>,
 }
 
 impl TerminalSession {
@@ -305,6 +313,11 @@ impl TerminalSession {
             tab_color: None,
             progress: None,
             cell_scale: 2.0,
+            tmux_pane: None,
+            control_mode: false,
+            tmux_parser: TmuxParser::new(),
+            tmux_events: Vec::new(),
+            probe_buf: Vec::new(),
         };
 
         match spawn_pty(opts) {
@@ -383,6 +396,121 @@ impl TerminalSession {
         session
     }
 
+    /// Create a terminal session that mirrors one tmux pane in control mode.
+    /// Output arrives via [`TerminalSession::feed`]; input is forwarded to
+    /// tmux with `send-keys -H` over `control`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_tmux_pane(
+        pane: u32,
+        control: flume::Sender<Vec<u8>>,
+        cols: usize,
+        rows: usize,
+        cell_width: f32,
+        cell_height: f32,
+        scrollback: usize,
+        theme: Theme,
+        cursor_blink: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let cols = cols.max(2);
+        let rows = rows.max(1);
+        let cell_width = cell_width.max(1.0);
+        let cell_height = cell_height.max(1.0);
+        let listener = Listener { events: Arc::new(Mutex::new(Vec::new())) };
+        let size = make_size(cols, rows, cell_width, cell_height);
+        let term = Crosswords::new(
+            size,
+            CursorShape::Block,
+            listener.clone(),
+            WindowId::from(0),
+            0,
+            scrollback.max(100),
+        );
+        let session = Self {
+            term,
+            processor: Processor::default(),
+            filter: Iterm2Filter::new(),
+            listener,
+            master: None,
+            child: None,
+            writer_tx: None,
+            title: String::new(),
+            cwd: None,
+            remote_host: None,
+            user_vars: HashMap::new(),
+            shell_integration: None,
+            badge: None,
+            highlight_cursor_line: false,
+            cursor_shape_override: None,
+            marks: Vec::new(),
+            annotations: Vec::new(),
+            open_annotation: None,
+            last_exit_code: None,
+            images: HashMap::new(),
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            exited: false,
+            error: None,
+            bell_count: 0,
+            attention: false,
+            theme,
+            cursor_blink,
+            blink_on: true,
+            last_activity: std::time::Instant::now(),
+            color_overrides: HashMap::new(),
+            tab_color: None,
+            progress: None,
+            cell_scale: 2.0,
+            tmux_pane: Some((pane, control)),
+            control_mode: false,
+            tmux_parser: TmuxParser::new(),
+            tmux_events: Vec::new(),
+            probe_buf: Vec::new(),
+        };
+        if cursor_blink {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(530))
+                        .await;
+                    let alive = this.update(cx, |session, cx| {
+                        session.blink_on = !session.blink_on;
+                        cx.notify();
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        session
+    }
+
+    /// Channel to write raw bytes to this session's PTY (used by tmux panes
+    /// to send control-mode commands to the tmux client).
+    pub fn writer_channel(&self) -> Option<flume::Sender<Vec<u8>>> {
+        self.writer_tx.clone()
+    }
+
+    pub fn is_control_mode(&self) -> bool {
+        self.control_mode
+    }
+
+    pub fn take_tmux_events(&mut self) -> Vec<TmuxEvent> {
+        std::mem::take(&mut self.tmux_events)
+    }
+
+    /// Leave tmux control mode and resume normal terminal processing.
+    pub fn exit_tmux_control(&mut self) {
+        self.control_mode = false;
+        self.tmux_parser.clear();
+        self.tmux_events.clear();
+        self.probe_buf.clear();
+    }
+
     /// Reset the cursor blink phase on user activity.
     fn touch(&mut self) {
         self.blink_on = true;
@@ -402,13 +530,63 @@ impl TerminalSession {
         if bytes.is_empty() {
             return;
         }
+        if let Some((pane, control)) = &self.tmux_pane {
+            // Forward input to tmux as `send-keys -H <hex bytes>`.
+            for chunk in bytes.chunks(256) {
+                let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+                let command = format!("send-keys -t %{pane} -H {}\n", hex.join(" "));
+                let _ = control.send(command.into_bytes());
+            }
+            return;
+        }
         if let Some(tx) = &self.writer_tx {
             let _ = tx.send(bytes.to_vec());
         }
     }
 
     /// Feed raw PTY output through the iTerm2 filter and VT parser.
+    ///
+    /// For a session running `tmux -CC`, the `DCS 1000p` handshake switches
+    /// the session into tmux control mode: subsequent output is parsed into
+    /// [`TmuxEvent`]s instead of being rendered.
     pub fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if self.control_mode {
+            let events = self.tmux_parser.feed(bytes);
+            self.tmux_events.extend(events);
+            return;
+        }
+        if self.tmux_pane.is_none() {
+            let data = if self.probe_buf.is_empty() {
+                bytes.to_vec()
+            } else {
+                let mut data = std::mem::take(&mut self.probe_buf);
+                data.extend_from_slice(bytes);
+                data
+            };
+            if let Some(pos) = find_bytes(&data, DCS_PREFIX) {
+                if pos > 0 {
+                    self.feed_normal(&data[..pos], cx);
+                }
+                self.control_mode = true;
+                self.tmux_parser = TmuxParser::new();
+                let events = self.tmux_parser.feed(&data[pos + DCS_PREFIX.len()..]);
+                self.tmux_events.extend(events);
+                return;
+            }
+            let keep = longest_prefix_suffix(&data, DCS_PREFIX);
+            let split = data.len() - keep;
+            if split > 0 {
+                self.feed_normal(&data[..split], cx);
+            }
+            if keep > 0 {
+                self.probe_buf = data[split..].to_vec();
+            }
+            return;
+        }
+        self.feed_normal(bytes, cx);
+    }
+
+    fn feed_normal(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         if !bytes.is_empty() {
             self.touch();
         }
@@ -1188,6 +1366,26 @@ fn compact_float(value: f32) -> String {
         }
     }
     s
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Length of the longest suffix of `data` that is a prefix of `pattern`.
+fn longest_prefix_suffix(data: &[u8], pattern: &[u8]) -> usize {
+    let max = data.len().min(pattern.len().saturating_sub(1));
+    for len in (1..=max).rev() {
+        if data[data.len() - len..] == pattern[..len] {
+            return len;
+        }
+    }
+    0
 }
 
 fn make_size(cols: usize, rows: usize, cell_w: f32, cell_h: f32) -> CrosswordsSize {

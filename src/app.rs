@@ -1,7 +1,7 @@
 //! Root GPUI view: tab bar, active terminal, keybindings and IME plumbing.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -15,6 +15,7 @@ use crate::shell_integration::{self, Installed};
 use crate::term::input::InputOptions;
 use crate::term::{self, CellMetrics, SearchMatch, SpawnOptions, TerminalSession, render};
 use crate::theme::{Rgb, Theme};
+use crate::tmux::{TmuxEvent, TmuxLayoutNode, TmuxSplitDir};
 use crate::{
     ClearBuffer, ClosePane, CloseTab, Copy, DecreaseFontSize, Find, IncreaseFontSize, NewTab,
     NextPane, NextTab, Paste, PreviousPane, PreviousTab, ResetFontSize, SplitDown, SplitRight,
@@ -25,6 +26,34 @@ use crate::{
 struct ContextMenuState {
     x: Pixels,
     y: Pixels,
+}
+
+struct TmuxPaneEntry {
+    native_id: usize,
+    session: Entity<TerminalSession>,
+}
+
+struct TmuxWindow {
+    id: u32,
+    name: String,
+    layout: Option<String>,
+    active_pane: Option<u32>,
+}
+
+/// State for native tmux control-mode integration (`tmux -CC`).
+struct TmuxState {
+    controller: Entity<TerminalSession>,
+    control_tx: flume::Sender<Vec<u8>>,
+    session_name: String,
+    windows: Vec<TmuxWindow>,
+    active_window: Option<u32>,
+    panes: HashMap<u32, TmuxPaneEntry>,
+    pane_dims: HashMap<usize, (usize, usize)>,
+    profile: Profile,
+    client_size: Rc<RefCell<(usize, usize)>>,
+    rebuild: bool,
+    /// Output that arrived for a pane before its session existed.
+    pending_output: HashMap<u32, Vec<u8>>,
 }
 
 /// State of an in-progress divider drag.
@@ -514,6 +543,7 @@ pub struct AppView {
     window_handle: Option<gpui::AnyWindowHandle>,
     _hotkey_manager: Option<GlobalHotKeyManager>,
     hotkey_id: Option<u32>,
+    tmux: Option<TmuxState>,
 }
 
 impl AppView {
@@ -614,6 +644,7 @@ impl AppView {
             window_handle: None,
             _hotkey_manager: hotkey_manager,
             hotkey_id,
+            tmux: None,
         }
     }
 
@@ -751,6 +782,36 @@ impl AppView {
             return;
         }
         self.exited_check = true;
+
+        // A session that started `tmux -CC` switches the window into tmux
+        // control-mode integration.
+        if self.tmux.is_none() {
+            let found = self.tabs.iter().find_map(|tab| {
+                tab.panes
+                    .iter()
+                    .find(|pane| pane.session.read(cx).is_control_mode())
+                    .map(|pane| (pane.session.clone(), pane.profile.clone()))
+            });
+            if let Some((controller, profile)) = found {
+                self.enter_tmux_mode(controller, profile, cx);
+            }
+        }
+        if let Some(mut tmux) = self.tmux.take() {
+            let events = tmux.controller.update(cx, |session, _| session.take_tmux_events());
+            let mut leave = tmux.controller.read(cx).exited;
+            if !events.is_empty() && self.process_tmux_events(&mut tmux, events, cx) {
+                leave = true;
+            }
+            if tmux.rebuild {
+                tmux.rebuild = false;
+                self.rebuild_tmux_tabs(&mut tmux, cx);
+            }
+            self.tmux = Some(tmux);
+            if leave {
+                self.leave_tmux_mode(cx);
+            }
+        }
+
         let mut changed = false;
         let mut tab_idx = 0;
         while tab_idx < self.tabs.len() {
@@ -805,6 +866,397 @@ impl AppView {
         }
         self.exited_check = false;
         cx.notify();
+    }
+
+    // ------------------------------------------------------------------
+    // tmux control-mode integration
+    // ------------------------------------------------------------------
+
+    fn enter_tmux_mode(
+        &mut self,
+        controller: Entity<TerminalSession>,
+        profile: Profile,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(control_tx) = controller.read(cx).writer_channel() else {
+            return;
+        };
+        let (cols, rows) = {
+            let session = controller.read(cx);
+            (session.cols, session.rows)
+        };
+        for tab in self.tabs.drain(..) {
+            for pane in &tab.panes {
+                self.pane_bounds.remove(&pane.id);
+                self.pane_metrics.remove(&pane.id);
+            }
+        }
+        self.active = 0;
+        self.marked_range = None;
+        self.marked_string.clear();
+        self.search = None;
+        self.hovered_annotation = None;
+        let _ = control_tx.send(
+            b"list-windows -F '#{window_id} #{window_layout} #{window_active} #{window_name}'\n"
+                .to_vec(),
+        );
+        let _ = control_tx.send(
+            b"list-panes -a -F '#{window_id} #{pane_id} #{pane_active}'\n".to_vec(),
+        );
+        let _ = control_tx.send(format!("refresh-client -C {cols},{rows}\n").into_bytes());
+        self.tmux = Some(TmuxState {
+            controller,
+            control_tx,
+            session_name: String::new(),
+            windows: Vec::new(),
+            active_window: None,
+            panes: HashMap::new(),
+            pane_dims: HashMap::new(),
+            profile,
+            client_size: Rc::new(RefCell::new((cols, rows))),
+            rebuild: false,
+            pending_output: HashMap::new(),
+        });
+    }
+
+    fn leave_tmux_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(mut tmux) = self.tmux.take() else {
+            return;
+        };
+        for tab in self.tabs.drain(..) {
+            for pane in &tab.panes {
+                self.pane_bounds.remove(&pane.id);
+                self.pane_metrics.remove(&pane.id);
+            }
+        }
+        for (_, entry) in tmux.panes.drain() {
+            self.pane_bounds.remove(&entry.native_id);
+            self.pane_metrics.remove(&entry.native_id);
+        }
+        tmux.pending_output.clear();
+        tmux.controller.update(cx, |session, _| session.exit_tmux_control());
+        self.active = 0;
+        self.marked_range = None;
+        self.marked_string.clear();
+        self.search = None;
+        let pane_id = self.alloc_pane_id();
+        self.tabs.push(Tab::single(
+            pane_id,
+            tmux.controller.clone(),
+            tmux.profile.clone(),
+        ));
+        self.sync_chrome_theme();
+    }
+
+    fn process_tmux_events(
+        &mut self,
+        tmux: &mut TmuxState,
+        events: Vec<TmuxEvent>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut leave = false;
+        let mut need_list = false;
+        for event in events {
+            match event {
+                TmuxEvent::Output { pane, data } => {
+                    if let Some(entry) = tmux.panes.get(&pane) {
+                        let session = entry.session.clone();
+                        session.update(cx, |session, cx| {
+                            session.feed(&data, cx);
+                            cx.notify();
+                        });
+                    } else {
+                        tmux.pending_output.entry(pane).or_default().extend_from_slice(&data);
+                    }
+                }
+                TmuxEvent::ResponseLine(line) => {
+                    let mut tokens = line.split_whitespace();
+                    let Some(window_token) = tokens.next() else {
+                        continue;
+                    };
+                    let Some(window_id) = window_token.strip_prefix('@').and_then(|s| s.parse::<u32>().ok()) else {
+                        continue;
+                    };
+                    let Some(second) = tokens.next() else {
+                        continue;
+                    };
+                    if let Some(pane_token) = second.strip_prefix('%') {
+                        // list-panes: @window %pane active
+                        if let Ok(pane) = pane_token.parse::<u32>() {
+                            let active = tokens.next() == Some("1");
+                            if let Some(window) = tmux.windows.iter_mut().find(|w| w.id == window_id) {
+                                if active {
+                                    window.active_pane = Some(pane);
+                                }
+                            }
+                            if active {
+                                tmux.rebuild = true;
+                            }
+                        }
+                    } else {
+                        // list-windows: @window layout active name...
+                        let layout = second.to_string();
+                        let active = tokens.next() == Some("1");
+                        let name = tokens.collect::<Vec<_>>().join(" ");
+                        let name = if name.is_empty() { "tmux".to_string() } else { name };
+                        if let Some(window) = tmux.windows.iter_mut().find(|w| w.id == window_id) {
+                            window.layout = Some(layout);
+                            window.name = name;
+                        } else {
+                            tmux.windows.push(TmuxWindow {
+                                id: window_id,
+                                name,
+                                layout: Some(layout),
+                                active_pane: None,
+                            });
+                            tmux.windows.sort_by_key(|w| w.id);
+                        }
+                        if active || tmux.active_window.is_none() {
+                            tmux.active_window = Some(window_id);
+                        }
+                        tmux.rebuild = true;
+                    }
+                }
+                TmuxEvent::WindowAdd(id) => {
+                    if !tmux.windows.iter().any(|w| w.id == id) {
+                        tmux.windows.push(TmuxWindow {
+                            id,
+                            name: "tmux".into(),
+                            layout: None,
+                            active_pane: None,
+                        });
+                        tmux.windows.sort_by_key(|w| w.id);
+                    }
+                    need_list = true;
+                    tmux.rebuild = true;
+                }
+                TmuxEvent::WindowClose(id) => {
+                    tmux.windows.retain(|w| w.id != id);
+                    if tmux.active_window == Some(id) {
+                        tmux.active_window = None;
+                    }
+                    tmux.rebuild = true;
+                }
+                TmuxEvent::WindowRenamed(id, name) => {
+                    if let Some(window) = tmux.windows.iter_mut().find(|w| w.id == id) {
+                        window.name = name;
+                    }
+                    tmux.rebuild = true;
+                }
+                TmuxEvent::LayoutChange { window, layout } => {
+                    if let Some(entry) = tmux.windows.iter_mut().find(|w| w.id == window) {
+                        entry.layout = Some(layout);
+                    } else {
+                        tmux.windows.push(TmuxWindow {
+                            id: window,
+                            name: "tmux".into(),
+                            layout: Some(layout),
+                            active_pane: None,
+                        });
+                        tmux.windows.sort_by_key(|w| w.id);
+                    }
+                    if tmux.active_window.is_none() {
+                        tmux.active_window = Some(window);
+                    }
+                    tmux.rebuild = true;
+                }
+                TmuxEvent::ActivePane { window, pane } => {
+                    if let Some(entry) = tmux.windows.iter_mut().find(|w| w.id == window) {
+                        entry.active_pane = Some(pane);
+                    }
+                    tmux.rebuild = true;
+                }
+                TmuxEvent::SessionWindowChanged { window } => {
+                    tmux.active_window = Some(window);
+                    tmux.rebuild = true;
+                }
+                TmuxEvent::SessionName(name) => tmux.session_name = name,
+                TmuxEvent::Exit(_) => leave = true,
+            }
+        }
+        if need_list {
+            let _ = tmux.control_tx.send(
+                b"list-windows -F '#{window_id} #{window_layout} #{window_active} #{window_name}'\n"
+                    .to_vec(),
+            );
+            let _ = tmux.control_tx.send(
+                b"list-panes -a -F '#{window_id} #{pane_id} #{pane_active}'\n".to_vec(),
+            );
+        }
+        leave
+    }
+
+    fn layout_to_native(
+        node: &TmuxLayoutNode,
+        panes: &HashMap<u32, usize>,
+        next_split: &mut usize,
+    ) -> LayoutNode {
+        match node {
+            TmuxLayoutNode::Leaf { pane, .. } => {
+                LayoutNode::Leaf(panes.get(pane).copied().unwrap_or(0))
+            }
+            TmuxLayoutNode::Split {
+                dir,
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                let id = *next_split;
+                *next_split += 1;
+                LayoutNode::Split {
+                    id,
+                    dir: match dir {
+                        TmuxSplitDir::Row => SplitDir::Row,
+                        TmuxSplitDir::Column => SplitDir::Column,
+                    },
+                    ratio: *ratio,
+                    first: Box::new(Self::layout_to_native(first, panes, next_split)),
+                    second: Box::new(Self::layout_to_native(second, panes, next_split)),
+                }
+            }
+        }
+    }
+
+    fn rebuild_tmux_tabs(&mut self, tmux: &mut TmuxState, cx: &mut Context<Self>) {
+        let mut new_tabs: Vec<Tab> = Vec::new();
+        let mut new_dims: HashMap<usize, (usize, usize)> = HashMap::new();
+        let mut window_ids: Vec<u32> = Vec::new();
+
+        for window in &tmux.windows {
+            let Some(layout_str) = &window.layout else {
+                continue;
+            };
+            let Some(parsed) = crate::tmux::parse_layout(layout_str) else {
+                continue;
+            };
+            let mut layout_panes = Vec::new();
+            parsed.panes(&mut layout_panes);
+            if layout_panes.is_empty() {
+                continue;
+            }
+            let mut pane_map: HashMap<u32, usize> = HashMap::new();
+            let mut panes: Vec<Pane> = Vec::new();
+            for (pane_num, cols, rows) in &layout_panes {
+                let entry = if let Some(entry) = tmux.panes.get(pane_num) {
+                    (entry.native_id, entry.session.clone())
+                } else {
+                    let native_id = self.alloc_pane_id();
+                    let control = tmux.control_tx.clone();
+                    let profile = tmux.profile.clone();
+                    let (cols, rows) = (*cols, *rows);
+                    let session = cx.new(|cx| {
+                        TerminalSession::new_tmux_pane(
+                            *pane_num,
+                            control,
+                            cols,
+                            rows,
+                            8.0,
+                            16.0,
+                            profile.scrollback,
+                            profile.theme.clone(),
+                            profile.cursor_blink,
+                            cx,
+                        )
+                    });
+                    self.observe_session(&session, cx);
+                    tmux.panes.insert(
+                        *pane_num,
+                        TmuxPaneEntry {
+                            native_id,
+                            session: session.clone(),
+                        },
+                    );
+                    if let Some(pending) = tmux.pending_output.remove(pane_num) {
+                        session.update(cx, |session, cx| {
+                            session.feed(&pending, cx);
+                            cx.notify();
+                        });
+                    }
+                    (native_id, session)
+                };
+                let (native_id, session) = entry;
+                session.update(cx, |session, cx| {
+                    session.title = window.name.clone();
+                    cx.notify();
+                });
+                pane_map.insert(*pane_num, native_id);
+                new_dims.insert(native_id, (*cols, *rows));
+                panes.push(Pane {
+                    id: native_id,
+                    session,
+                    profile: tmux.profile.clone(),
+                });
+            }
+            let root = Self::layout_to_native(&parsed, &pane_map, &mut self.next_split_id);
+            let active_pane = window
+                .active_pane
+                .and_then(|pane| pane_map.get(&pane).copied())
+                .unwrap_or(panes[0].id);
+            new_tabs.push(Tab {
+                root,
+                panes,
+                active_pane,
+            });
+            window_ids.push(window.id);
+        }
+
+        // Drop panes that are no longer part of any window.
+        let alive: HashSet<usize> = new_dims.keys().copied().collect();
+        let stale: Vec<u32> = tmux
+            .panes
+            .iter()
+            .filter(|(_, entry)| !alive.contains(&entry.native_id))
+            .map(|(pane, _)| *pane)
+            .collect();
+        for pane in stale {
+            if let Some(entry) = tmux.panes.remove(&pane) {
+                self.pane_bounds.remove(&entry.native_id);
+                self.pane_metrics.remove(&entry.native_id);
+            }
+        }
+
+        let active_window = tmux
+            .active_window
+            .filter(|id| window_ids.contains(id))
+            .or_else(|| window_ids.first().copied());
+        tmux.active_window = active_window;
+        self.active = active_window
+            .and_then(|id| window_ids.iter().position(|w| *w == id))
+            .unwrap_or(0)
+            .min(new_tabs.len().saturating_sub(1));
+        self.tabs = new_tabs;
+        tmux.pane_dims = new_dims;
+        self.sync_chrome_theme();
+    }
+
+    fn tmux_send(&self, command: &str) {
+        if let Some(tmux) = &self.tmux {
+            let _ = tmux.control_tx.send(format!("{command}\n").into_bytes());
+        }
+    }
+
+    fn tmux_pane_number(&self, native_pane_id: usize) -> Option<u32> {
+        self.tmux.as_ref().and_then(|tmux| {
+            tmux.panes
+                .iter()
+                .find(|(_, entry)| entry.native_id == native_pane_id)
+                .map(|(pane, _)| *pane)
+        })
+    }
+
+    fn tmux_active_pane_number(&self) -> Option<u32> {
+        let tab = self.tabs.get(self.active)?;
+        self.tmux_pane_number(tab.active_pane)
+    }
+
+    fn tmux_window_id_for_tab(&self, tab_index: usize) -> Option<u32> {
+        let tmux = self.tmux.as_ref()?;
+        tmux.windows
+            .iter()
+            .filter(|w| w.layout.is_some())
+            .nth(tab_index)
+            .map(|w| w.id)
     }
 
     fn alloc_pane_id(&mut self) -> usize {
@@ -908,6 +1360,10 @@ impl AppView {
     }
 
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tmux.is_some() {
+            self.tmux_send("new-window");
+            return;
+        }
         self.clear_marked(window);
         self.search = None;
         let profile = self
@@ -931,6 +1387,10 @@ impl AppView {
 
     /// Open a new tab using the named profile (gpterm or imported iTerm2).
     fn new_tab_with_profile(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tmux.is_some() {
+            self.tmux_send("new-window");
+            return;
+        }
         let Some(profile) = self.profile_by_name(name).cloned() else {
             return;
         };
@@ -960,6 +1420,9 @@ impl AppView {
         self.clear_marked(window);
         self.search = None;
         self.sync_chrome_theme();
+        if let Some(pane) = self.tmux_pane_number(pane_id) {
+            self.tmux_send(&format!("select-pane -t %{pane}"));
+        }
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -969,6 +1432,16 @@ impl AppView {
     }
 
     fn split_active(&mut self, dir: SplitDir, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tmux.is_some() {
+            if let Some(pane) = self.tmux_active_pane_number() {
+                let flag = match dir {
+                    SplitDir::Row => "-h",
+                    SplitDir::Column => "-v",
+                };
+                self.tmux_send(&format!("split-window {flag} -t %{pane}"));
+            }
+            return;
+        }
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
@@ -996,6 +1469,17 @@ impl AppView {
     /// last pane.
     fn close_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.is_empty() {
+            return;
+        }
+        if self.tmux.is_some() {
+            let tab = &self.tabs[self.active.min(self.tabs.len() - 1)];
+            if tab.panes.len() > 1 {
+                if let Some(pane) = self.tmux_pane_number(tab.active_pane) {
+                    self.tmux_send(&format!("kill-pane -t %{pane}"));
+                }
+            } else if let Some(window_id) = self.tmux_window_id_for_tab(self.active) {
+                self.tmux_send(&format!("kill-window -t @{window_id}"));
+            }
             return;
         }
         self.clear_marked(window);
@@ -1040,6 +1524,9 @@ impl AppView {
         self.clear_marked(window);
         self.search = None;
         self.sync_chrome_theme();
+        if let Some(pane) = self.tmux_pane_number(next) {
+            self.tmux_send(&format!("select-pane -t %{pane}"));
+        }
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -1080,6 +1567,9 @@ impl AppView {
             self.clear_marked(window);
             self.search = None;
             self.sync_chrome_theme();
+            if let Some(pane) = self.tmux_pane_number(id) {
+                self.tmux_send(&format!("select-pane -t %{pane}"));
+            }
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -1087,6 +1577,12 @@ impl AppView {
 
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
+            return;
+        }
+        if self.tmux.is_some() {
+            if let Some(window_id) = self.tmux_window_id_for_tab(index) {
+                self.tmux_send(&format!("kill-window -t @{window_id}"));
+            }
             return;
         }
         self.clear_marked(window);
@@ -1115,6 +1611,9 @@ impl AppView {
             self.search = None;
             self.active = index;
             self.sync_chrome_theme();
+            if let Some(window_id) = self.tmux_window_id_for_tab(index) {
+                self.tmux_send(&format!("select-window -t @{window_id}"));
+            }
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -1129,6 +1628,9 @@ impl AppView {
         self.search = None;
         self.active = ((self.active as isize + delta).rem_euclid(len)) as usize;
         self.sync_chrome_theme();
+        if let Some(window_id) = self.tmux_window_id_for_tab(self.active) {
+            self.tmux_send(&format!("select-window -t @{window_id}"));
+        }
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -2447,6 +2949,17 @@ impl AppView {
                 .tabs
                 .get(tab_index)
                 .is_some_and(|tab| tab.active_pane == pane_id);
+        let tmux_pane_dims = self
+            .tmux
+            .as_ref()
+            .and_then(|tmux| tmux.pane_dims.get(&pane_id).copied());
+        let tmux_client = if is_active {
+            self.tmux
+                .as_ref()
+                .map(|tmux| (tmux.client_size.clone(), tmux.control_tx.clone()))
+        } else {
+            None
+        };
         let theme = profile.theme.clone();
         let focus = self.focus_handle.clone();
         let font_family = profile.font_family.clone();
@@ -2524,9 +3037,10 @@ impl AppView {
                     }
                 });
                 canvas_session.update(cx, |s, cx| {
+                    let (grid_cols, grid_rows) = tmux_pane_dims.unwrap_or((cols, rows));
                     s.resize(
-                        cols,
-                        rows,
+                        grid_cols,
+                        grid_rows,
                         f32::from(metrics.width),
                         f32::from(metrics.height),
                         metrics.scale,
@@ -2545,6 +3059,19 @@ impl AppView {
                         cx,
                     );
                 });
+                if let Some((client_size, control_tx)) = &tmux_client {
+                    let win = window.bounds();
+                    let w = (f32::from(win.size.width) - 2.0 * padding - 2.0).max(1.0);
+                    let h = (f32::from(win.size.height) - 32.0 - 2.0 * padding - 2.0).max(1.0);
+                    let overall_cols = ((w / f32::from(metrics.width)).floor() as usize).max(2);
+                    let overall_rows = ((h / f32::from(metrics.height)).floor() as usize).max(1);
+                    let mut current = client_size.borrow_mut();
+                    if *current != (overall_cols, overall_rows) {
+                        *current = (overall_cols, overall_rows);
+                        let _ = control_tx
+                            .send(format!("refresh-client -C {overall_cols},{overall_rows}\n").into_bytes());
+                    }
+                }
                 if is_active {
                     window.handle_input(
                         &focus,
@@ -3993,6 +4520,120 @@ mod tests {
             view.tabs[view.active].active_profile().font_size
         });
         assert_eq!(size, 23.0);
+    }
+
+    struct TmuxServerGuard(String);
+    impl Drop for TmuxServerGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("tmux")
+                .args(["-L", &self.0, "kill-server"])
+                .output();
+        }
+    }
+
+    #[gpui::test]
+    async fn tmux_control_mode_mirrors_windows_and_panes(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::app::bind_keys(cx));
+        let server = format!("gpterm_it_{}", std::process::id());
+        let _server_guard = TmuxServerGuard(server.clone());
+        let _ = std::process::Command::new("tmux")
+            .args(["-L", &server, "kill-server"])
+            .output();
+        let cli = CliOptions {
+            command: Some(vec![
+                "tmux".into(),
+                "-L".into(),
+                server.clone(),
+                "-CC".into(),
+                "new".into(),
+                "-s".into(),
+                "itest".into(),
+                "-x".into(),
+                "80".into(),
+                "-y".into(),
+                "24".into(),
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo TMUX_READY; cat".into(),
+            ]),
+            font_family: Some("Menlo".into()),
+            ..Default::default()
+        };
+        let window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|cx| AppView::new(cli, window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).unwrap();
+
+        let mut tmux_ready = false;
+        for _ in 0..300 {
+            std::thread::sleep(Duration::from_millis(20));
+            vcx.run_until_parked();
+            if view.read_with(&vcx, |view, _| {
+                view.tmux.is_some() && !view.tabs.is_empty()
+            }) {
+                tmux_ready = true;
+                break;
+            }
+        }
+        assert!(tmux_ready, "tmux control mode did not start");
+        let text = wait_for(&view, &mut vcx, "TMUX_READY");
+        assert!(text.contains("TMUX_READY"), "tmux pane output missing:\n{text}");
+
+        // Typing is forwarded to the tmux pane with send-keys.
+        vcx.simulate_keystrokes("h e l l o");
+        let text = wait_for(&view, &mut vcx, "hello");
+        assert!(text.contains("hello"), "typed input did not reach tmux pane:\n{text}");
+
+        // Cmd+D asks tmux to split the window; the layout is mirrored.
+        vcx.simulate_keystrokes("cmd-d");
+        let mut split = false;
+        for _ in 0..300 {
+            std::thread::sleep(Duration::from_millis(20));
+            vcx.run_until_parked();
+            if view.read_with(&vcx, |view, _| {
+                view.tabs.first().is_some_and(|tab| tab.panes.len() == 2)
+            }) {
+                split = true;
+                break;
+            }
+        }
+        assert!(split, "tmux split was not mirrored as a native split");
+
+        // Cmd+T asks tmux for a new window; it appears as a new native tab.
+        vcx.simulate_keystrokes("cmd-t");
+        let mut new_tab = false;
+        for _ in 0..300 {
+            std::thread::sleep(Duration::from_millis(20));
+            vcx.run_until_parked();
+            if view.read_with(&vcx, |view, _| view.tabs.len() == 2) {
+                new_tab = true;
+                break;
+            }
+        }
+        assert!(new_tab, "tmux new-window was not mirrored as a native tab");
+
+        // Cmd+W closes the active pane (or window when it is the last pane).
+        vcx.simulate_keystrokes("cmd-w");
+        let mut closed = false;
+        for _ in 0..300 {
+            std::thread::sleep(Duration::from_millis(20));
+            vcx.run_until_parked();
+            if view.read_with(&vcx, |view, _| view.tabs.len() == 1) {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "killing the tmux window did not close the native tab");
     }
 
     #[gpui::test]

@@ -294,13 +294,10 @@ fn resolve_iterm_font(spec: &str) -> Option<(String, Option<f32>)> {
     Some((family, size))
 }
 
-/// Turn an iTerm2 `Command` string into an argv. iTerm2's tmux control mode
-/// (`tmux -CC`) isn't supported, so `-CC` is dropped to run regular tmux.
+/// Turn an iTerm2 `Command` string into an argv. `tmux -CC` commands are
+/// detected by the terminal and turned into native tabs/panes.
 fn build_command(command: &str) -> Vec<String> {
-    let mut tokens: Vec<&str> = command.split_whitespace().collect();
-    if tokens.first().is_some_and(|token| token.ends_with("tmux")) {
-        tokens.retain(|token| *token != "-CC");
-    }
+    let tokens: Vec<&str> = command.split_whitespace().collect();
     vec!["/bin/sh".to_string(), "-c".to_string(), tokens.join(" ")]
 }
 
@@ -378,7 +375,7 @@ mod tests {
         let command = p.command.as_ref().unwrap();
         assert_eq!(command[0], "/bin/sh");
         assert_eq!(command[1], "-c");
-        assert_eq!(command[2], "/opt/homebrew/bin/tmux new -A -s main");
+        assert_eq!(command[2], "/opt/homebrew/bin/tmux -CC new -A -s main");
         let theme = p.theme.as_ref().unwrap();
         assert_eq!(theme.background, Rgb::new(0, 26, 51));
         assert_eq!(theme.ansi[1], Rgb::new(255, 0, 0));

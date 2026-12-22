@@ -6,6 +6,7 @@ mod iterm_profiles;
 mod shell_integration;
 mod term;
 mod theme;
+mod tmux;
 
 use std::path::PathBuf;
 
