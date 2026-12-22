@@ -26,11 +26,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Import Developer ID certificate (if configured)
-        if: env.APPLE_CERTIFICATE_P12 != ''
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
+          if [ -z "${APPLE_CERTIFICATE_P12:-}" ]; then
+            echo "No Developer ID certificate configured; will use ad-hoc signing."
+            exit 0
+          fi
           KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
           security create-keychain -p "temp-pass" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
@@ -45,19 +48,22 @@ jobs:
         env:
           CODESIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
-          if [ -z "$CODESIGN_IDENTITY" ]; then
+          if [ -z "${CODESIGN_IDENTITY:-}" ]; then
             CODESIGN_IDENTITY="-"
           fi
           CODESIGN_IDENTITY="$CODESIGN_IDENTITY" scripts/bundle.sh release
 
       - name: Notarize KiriTerm.app (if configured)
-        if: env.APPLE_SIGNING_IDENTITY != '' && env.APPLE_ID != '' && env.APPLE_TEAM_ID != '' && env.APPLE_APP_SPECIFIC_PASSWORD != ''
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
+          if [ -z "${APPLE_SIGNING_IDENTITY:-}" ] || [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ] || [ -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; then
+            echo "Notarization secrets not configured; skipping notarization."
+            exit 0
+          fi
           ditto -c -k --keepParent target/KiriTerm.app target/KiriTerm-notarize.zip
           xcrun notarytool submit target/KiriTerm-notarize.zip \
             --apple-id "$APPLE_ID" \
