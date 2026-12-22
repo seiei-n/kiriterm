@@ -1,74 +1,109 @@
-# KiriTerm
+<p align="center">
+  <img src="assets/icon-1024.png" width="120" height="120" alt="KiriTerm icon" />
+</p>
 
-An **iTerm2-compatible macOS terminal emulator** built with [GPUI](https://www.gpui.rs/) (Zed's GPU-accelerated UI framework) and [rio-vt](https://crates.io/crates/rio-vt).
+<h1 align="center">KiriTerm</h1>
 
-*[日本語 README はこちら](README.ja.md)*
+<p align="center">
+  <strong>A GPU-accelerated macOS terminal emulator with deep iTerm2 compatibility.</strong><br />
+  <sub><em>Kiri (霧 / 切り)</em> — frosted glass &amp; crisp split panes, powered by <a href="https://www.gpui.rs/">GPUI</a> and <a href="https://crates.io/crates/rio-vt">rio-vt</a>.</sub>
+</p>
 
-> **Why KiriTerm?**
-> Existing GPUI-based terminals lacked deep iTerm2 compatibility — inline images (`OSC 1337`), native `tmux -CC` control mode, iTerm2 profile & `.itermcolors` imports, annotations, shell integration marks, and iTerm2 keymaps. KiriTerm brings GPU-accelerated rendering together with a low-friction migration path from iTerm2.
+<p align="center">
+  <a href="https://github.com/seiei-n/kiriterm/actions/workflows/ci.yml"><img src="https://github.com/seiei-n/kiriterm/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-black?logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon" />
+  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-DEA584?logo=rust&logoColor=white" alt="Rust + GPUI" />
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue" alt="License" /></a>
+</p>
 
-## Highlights
+<p align="center">
+  <a href="#features">Features</a> •
+  <a href="#quick-start">Quick Start</a> •
+  <a href="#configuration">Configuration</a> •
+  <a href="#key-bindings">Key Bindings</a> •
+  <a href="README.ja.md">日本語</a>
+</p>
 
-- **GPU-accelerated rendering with GPUI** — crisp text shaping, 24-bit truecolor, Nerd Font auto-fallback (Mono variants prioritized), emoji & CJK wide glyphs, and full Japanese/CJK IME inline preedit.
-- **Drop-in iTerm2 compatibility**
-  - **Automatic iTerm2 profile import** from `com.googlecode.iterm2.plist` and `DynamicProfiles/*.json` (fonts resolved via CoreText, colors, scrollback, Option key, badges, custom commands, working directories).
-  - **`.itermcolors` color presets**, runtime `OSC 1337;SetColors`, `OSC 9;4` tab progress bars, `OSC 1337;Badge`, and `OSC 8` clickable hyperlinks.
-  - **Inline graphics**: `OSC 1337` images (`File=` & `MultipartFile` / `FilePart` / `FileEnd`), plus Sixel and Kitty graphics via `rio-vt`.
-  - **Shell integration**: `OSC 133` prompt/command marks (`A`/`B`/`C`/`D`) and `OSC 1337` `SetMark`, `CurrentDir`, `RemoteHost`, `SetUserVar`, `Copy`, `CopyToClipboard`/`EndCopy`, `AddAnnotation`/`AddHiddenAnnotation`, `RequestAttention` (Dock bounce + background tab indicator), and `OSC 9`/`777` native macOS notifications.
-- **Native `tmux -CC` control-mode integration**
-  - Mirrors tmux windows as native tabs and splits as native panes while preserving all other non-tmux tabs.
-  - Restores pre-existing pane contents, scrollback, ANSI colors, and cursor position on attach via `capture-pane -p -e`.
-  - Translates native shortcuts (`Cmd+T`, `Cmd+D`, `Cmd+Shift+D`, `Cmd+W`, pane/tab switching, resizes) into tmux control commands.
-- **Modern macOS desktop ergonomics**
-  - **Multiple windows (`Cmd+N`)**, tabs, split panes with draggable dividers, scrollback regex search (`Cmd+F`, IME-aware), right-click context menu, copy-on-select, and scrollbar dragging.
-  - **Frosted glass transparency & blur** (`NSVisualEffectView`), configurable live from the **GUI Settings overlay (`Cmd+,`)**.
-  - **Global hotkey window** (`hotkey = "alt+space"`) to toggle KiriTerm from anywhere.
+---
 
-## iTerm2 Compatibility Matrix
+## Features
 
-| Feature | Status |
+### Drop-in iTerm2 Compatibility
+Switch without giving up your workflow. KiriTerm automatically imports your existing **iTerm2 profiles** (`com.googlecode.iterm2.plist` & `DynamicProfiles/*.json`), loads **`.itermcolors`** themes, and implements iTerm2's proprietary `OSC 1337` & `OSC 133` protocols — inline images (`imgcat`), prompt marks, annotations, badges, dynamic colors, clipboard capture, and default macOS keymaps.
+
+### Native `tmux -CC` Control Mode
+Run `tmux -CC` and get native tabs for tmux windows and native split panes for tmux splits — while keeping all your other non-tmux tabs untouched. Attaching to an existing session automatically restores pane contents, scrollback, ANSI colors, and cursor position via `capture-pane -p -e`.
+
+### GPU-Accelerated Rendering & Craft
+Built on Zed's [GPUI](https://www.gpui.rs/) framework with batched PTY I/O, on-demand cursor blink, and binary-searched search overlays:
+- **24-bit truecolor**, bold/italic/curly underline/strikethrough, dim, inverse
+- **Automatic Nerd Font fallback** (prioritizing Mono variants) + Emoji & CJK wide glyphs
+- **Inline IME composition** for Japanese / CJK input with caret & underline at the cursor
+- **Frosted glass translucency & blur** (`NSVisualEffectView`), tunable live in Settings
+- **Inline graphics**: `OSC 1337` (single & multipart), Sixel, and Kitty graphics protocol
+
+### Modern macOS Desktop Ergonomics
+- **Multiple windows (`Cmd+N`)**, tabs, and arbitrarily nested **split panes** with draggable dividers
+- **Live GUI Settings (`Cmd+,`)** — tweak theme, font, opacity, blur, hotkey, and profiles with instant preview
+- **Global hotkey window** (`alt+space`, etc.) to summon or hide KiriTerm from anywhere
+- **Scrollback regex search (`Cmd+F`)** with IME support, match counter, and auto-scroll
+- **Native macOS notifications** (`OSC 9` / `OSC 777`) and **Dock bounce + background tab indicator** (`RequestAttention`)
+
+<details>
+<summary><strong>Full iTerm2 &amp; Terminal Protocol Support Matrix</strong></summary>
+
+| Protocol / Feature | Details |
 |---|---|
-| `OSC 1337` inline images (`File=`, PNG/JPEG/GIF/WebP/BMP) | Supported (grid-aligned, scroll & resize tracking) |
-| `OSC 1337` multipart transfers (`MultipartFile` / `FilePart` / `FileEnd`) | Supported |
-| `OSC 1337` `SetMark` & `OSC 133` `A`/`B`/`C`/`D` | Supported (gutter + scrollbar marks, `Cmd+↑/↓` jump, exit codes) |
-| `OSC 1337` `CurrentDir` / `RemoteHost` / `SetUserVar` | Supported |
-| `OSC 1337` `ClearScrollback` / `Copy` / `CopyToClipboard`…`EndCopy` | Supported |
-| `OSC 1337` `AddAnnotation` / `AddHiddenAnnotation` / `AddNote` | Supported (gutter markers, underlines, popups) |
-| `OSC 1337` `Badge` / `HighlightCursorLine` / `CursorShape` | Supported |
-| `OSC 1337` `SetColors` (`fg`/`bg`/`tab=`/ANSI) & `OSC 9;4` progress | Supported |
-| `OSC 1337` `Capabilities` / `ReportCellSize` / `ReportVariable` / `StealFocus` | Supported |
-| `OSC 1337` `RequestAttention` & `OSC 9` / `OSC 777` notifications | Supported (Dock bounce, tab dot, macOS notifications) |
-| `.itermcolors` presets & iTerm2 profile import | Supported |
-| `tmux -CC` control mode | Supported (window/pane mirroring, attach screen restore) |
-| `OSC 8` hyperlinks, `OSC 52` clipboard, Sixel & Kitty graphics | Supported |
+| `OSC 1337` Inline Images (`File=`) | PNG / JPEG / GIF / WebP / BMP, grid-aligned, scroll & resize tracking |
+| `OSC 1337` Multipart Images | `MultipartFile=` / `FilePart=` / `FileEnd` reassembly |
+| `OSC 1337` `SetMark` & `OSC 133` `A`/`B`/`C`/`D` | Gutter & scrollbar marks, `Cmd+↑/↓` prompt navigation, exit status |
+| `OSC 1337` `CurrentDir` / `RemoteHost` / `SetUserVar` | Working directory tracking, tab titles, session metadata |
+| `OSC 1337` `Copy` & `CopyToClipboard`…`EndCopy` | Direct clipboard write & silent output capture |
+| `OSC 1337` `AddAnnotation` / `AddHiddenAnnotation` | Gutter markers, range underlines, hover & immediate popups |
+| `OSC 1337` `SetColors` & `OSC 9;4` Progress | Runtime palette/tab colors and tab progress bars (normal/error/pause/indeterminate) |
+| `OSC 1337` `Badge` / `HighlightCursorLine` / `CursorShape` | Corner badge, cursor line highlight, block/beam/underline shapes |
+| `OSC 1337` `Capabilities` / `ReportCellSize` / `ReportVariable` / `StealFocus` | Full feature reporting & session queries (`TERM_PROGRAM=iTerm.app`) |
+| `OSC 1337` `RequestAttention` & `OSC 9` / `777` | Dock icon bounce (`Critical` / `Informational` / `Cancel`), tab dot, macOS notifications |
+| `OSC 8` / `OSC 52` / Kitty Keyboard / Mouse | `Cmd+Click` links, clipboard sync, CSI u, X10/SGR/UTF-8 mouse, bracketed paste |
+| Sixel & Kitty Graphics | Rendered natively via `rio-vt` |
 
-## Requirements & Build
+</details>
 
+---
+
+## Quick Start
+
+### Prerequisites
 - **macOS 14+** (Apple Silicon)
-- **Rust** (pinned via `rust-toolchain.toml`)
-- **Xcode** and the **Metal Toolchain** (`xcodebuild -downloadComponent MetalToolchain`)
+- **Rust** (pinned via [`rust-toolchain.toml`](rust-toolchain.toml))
+- **Xcode** + **Metal Toolchain** (`xcodebuild -downloadComponent MetalToolchain`)
+
+### Build & Install
 
 ```sh
-# Run directly
-cargo run
-cargo run -- --opacity 0.85 --blur
-cargo run -- --theme ~/Downloads/SolarizedDark.itermcolors
-cargo run -- -d ~/src
+git clone https://github.com/seiei-n/kiriterm.git
+cd kiriterm
 
-# Run the full test suite (56 unit, E2E, and live tmux integration tests)
-cargo test
-
-# Build KiriTerm.app bundle (ad-hoc signed by default)
+# Build KiriTerm.app and install to /Applications
 scripts/bundle.sh release
 cp -R target/KiriTerm.app /Applications/
 
-# Optional: expose `kiriterm` on your PATH
+# Optional: add `kiriterm` CLI launcher to PATH
 mkdir -p ~/.local/bin
 printf '#!/bin/sh\nexec "/Applications/KiriTerm.app/Contents/MacOS/kiriterm" "$@"\n' > ~/.local/bin/kiriterm
 chmod +x ~/.local/bin/kiriterm
 ```
 
-### Code Signing & Notarization (for distribution)
+### Run from Source
+
+```sh
+cargo run
+cargo run -- --opacity 0.85 --blur
+cargo run -- --theme ~/Downloads/SolarizedDark.itermcolors
+cargo run -- -d ~/src
+```
+
+### Signing & Notarization
 
 ```sh
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
@@ -76,18 +111,18 @@ NOTARY_PROFILE="kiriterm-notary" \
 scripts/release.sh
 ```
 
-Store credentials beforehand via `xcrun notarytool store-credentials <profile> ...`.
+---
 
 ## Configuration
 
-Settings live in `~/.config/kiriterm/config.toml` and can also be edited live via **`Cmd+,`** (or `kiriterm --settings`):
+Open the built-in **Settings overlay (`Cmd+,`)** or edit `~/.config/kiriterm/config.toml`:
 
 ```toml
 font_family = "Menlo"            # e.g. "FiraCode Nerd Font Mono"
-font_fallbacks = []              # Installed Nerd Fonts are auto-detected
+font_fallbacks = []              # Installed Nerd Fonts are detected automatically
 font_size = 13.0
 line_height = 1.25
-theme = "iterm2-dark"            # Or path to any .itermcolors file
+theme = "iterm2-dark"            # Or path to any .itermcolors preset
 option_as_meta = true
 scrollback = 10000
 shell_integration = true
@@ -97,10 +132,10 @@ copy_on_select = true
 default_directory = "~/src"
 padding = 8.0
 use_iterm2_profiles = true       # Auto-import iTerm2 profiles
-profile = "default"              # Default profile (KiriTerm or iTerm2 name)
+profile = "default"              # Default profile (KiriTerm or iTerm2)
 hotkey = "alt+space"             # Global hotkey toggle (optional)
-background_opacity = 1.0         # 0.2..=1.0
-background_blur = false          # Frosted glass blur
+background_opacity = 0.90        # 0.2..=1.0
+background_blur = true           # Frosted glass blur
 
 [profiles.dev]
 font_family = "FiraCode Nerd Font Mono"
@@ -110,12 +145,13 @@ scrollback = 20000
 default_directory = "~/src"
 ```
 
-### CLI Options
+<details>
+<summary><strong>CLI Options</strong></summary>
 
-```
---profile <NAME>              Profile to use for the first tab
---list-profiles               List available profiles (including iTerm2's)
---hotkey <COMBO>              Global hotkey to show/hide window (e.g. 'alt+space')
+```text
+--profile <NAME>              Profile for the initial tab (KiriTerm or iTerm2)
+--list-profiles               List available profiles (including imported iTerm2 profiles)
+--hotkey <COMBO>              Global hotkey to toggle window (e.g. 'alt+space')
 --settings                    Open the settings overlay on launch
 --opacity <0.2-1.0>           Terminal background opacity
 --blur                        Blur behind translucent window
@@ -127,6 +163,10 @@ default_directory = "~/src"
 -h, --help / -V, --version
 ```
 
+</details>
+
+---
+
 ## Key Bindings
 
 | Shortcut | Action |
@@ -134,46 +174,56 @@ default_directory = "~/src"
 | `Cmd+N` | New window |
 | `Cmd+T` | New tab |
 | `Cmd+D` / `Cmd+Shift+D` | Split pane vertically / horizontally |
-| `Cmd+W` | Close active pane (or tab if last pane) |
-| `Cmd+Shift+W` | Close tab |
-| `Cmd+Option+Arrow` | Focus pane in direction |
+| `Cmd+W` / `Cmd+Shift+W` | Close active pane / close tab |
+| `Cmd+Option+Arrow` | Move focus between panes directionally |
 | `Cmd+[` / `Cmd+]` | Previous / next pane |
-| `Cmd+Shift+[` / `]` / `Ctrl+Tab` | Previous / next tab |
-| `Cmd+1..9` | Select tab |
+| `Cmd+Shift+[` / `]` · `Ctrl+Tab` | Previous / next tab |
+| `Cmd+1..9` | Jump to tab |
+| `Cmd+F` | Regex search (`Enter`/`↓`/`Cmd+G` next, `Shift+Enter`/`↑`/`Cmd+Shift+G` prev) |
+| `Cmd+,` | Settings overlay |
 | `Cmd+C` / `Cmd+V` | Copy / paste (bracketed-paste aware) |
-| `Cmd+K` | Clear screen and scrollback |
-| `Cmd+F` | Regex search (`Enter`/`↓`/`Cmd+G` next, `Shift+Enter`/`↑`/`Cmd+Shift+G` prev, `Esc` close) |
-| `Cmd+,` | Open settings overlay |
-| `Cmd+=` / `Cmd+-` / `Cmd+0` | Increase / decrease / reset font size |
+| `Cmd+K` | Clear buffer & scrollback |
+| `Cmd+=` / `Cmd+-` / `Cmd+0` | Zoom font in / out / reset |
 | `Cmd+↑` / `Cmd+↓` | Jump to previous / next prompt mark |
 | `Cmd+←` / `Cmd+→` / `Cmd+⌫` | Line start (`Ctrl-A`) / end (`Ctrl-E`) / kill to start (`Ctrl-U`) |
 | `Option+←` / `Option+→` / `Option+⌫` | Word back (`Esc b`) / forward (`Esc f`) / kill word (`Ctrl-W`) |
-| `Shift+Enter` | Insert newline (`ESC CR`, for TUI apps like Claude Code) |
+| `Shift+Enter` | Insert newline (`ESC CR`, for TUI apps such as Claude Code) |
+
+---
 
 ## Shell Integration
 
-- **zsh**: Automatically bootstrapped via `ZDOTDIR` without modifying your dotfiles (`~/.config/kiriterm/shell-integration/kiriterm.zsh`).
+- **zsh**: Bootstrapped automatically via `ZDOTDIR` — no changes to your dotfiles.
 - **bash**: Add `source ~/.config/kiriterm/shell-integration/kiriterm.bash` to `~/.bashrc`.
 - **fish**: Add `source ~/.config/kiriterm/shell-integration/kiriterm.fish` to `~/.config/fish/config.fish`.
-- Official iTerm2 shell integration scripts (`iterm2_shell_integration.zsh`) also work out of the box.
+- Official iTerm2 shell integration scripts also work out of the box.
 
-## Architecture
+---
 
+## Development & Architecture
+
+```sh
+cargo test   # 56 unit, GPUI E2E, and live tmux integration tests
 ```
+
+<details>
+<summary><strong>Source Layout</strong></summary>
+
+```text
 src/
-  main.rs              Entry point, CLI parsing, actions, menus, window creation
-  macos.rs             Native macOS notifications (OSC 9/777) and Dock attention
+  main.rs              Entry point, CLI, actions, menus, multi-window launcher
+  macos.rs             Native macOS notifications (OSC 9/777) & Dock attention
   app/
     mod.rs             Root AppView, tabs/panes/input/IME, shared global hotkey
-    layout.rs          Binary split-pane LayoutNode, Tab, Pane
-    profile.rs         Profile resolution, Nerd Font fallback detection
-    tmux_ui.rs         tmux -CC integration (tab isolation, attach screen restore)
+    layout.rs          Binary split-pane tree (LayoutNode), Tab, Pane
+    profile.rs         Profile resolution & Nerd Font fallback detection
+    tmux_ui.rs         tmux -CC integration (tab isolation & attach restore)
     search.rs          Scrollback regex search (Cmd+F)
     settings.rs        Live GUI settings overlay (Cmd+,)
-    render_ui.rs       Tab bar, context menu, split panes rendering
+    render_ui.rs       Tab bar, context menu, split layout & canvas wiring
     tests.rs           GPUI E2E and live tmux integration tests
-  config.rs            TOML configuration
-  theme.rs             Theme and .itermcolors parser
+  config.rs            TOML configuration loader/saver
+  theme.rs             Theme & .itermcolors parser
   iterm2.rs            Order-preserving streaming OSC 1337 / 133 / 9 filter
   iterm_profiles.rs    iTerm2 plist / DynamicProfiles importer & CoreText lookup
   hotkey.rs            Global hotkey string parser
@@ -181,9 +231,11 @@ src/
   shell_integration.rs Bundled shell integration installer & zsh bootstrap
   term/
     mod.rs             PTY session (batched reads, rio-vt, on-demand blink)
-    input.rs           GPUI Keystroke -> xterm / iTerm2 / Kitty keyboard encoding
-    render.rs          GPUI terminal painter (text runs, images, search binary search)
+    input.rs           GPUI Keystroke -> xterm / iTerm2 / Kitty encoder
+    render.rs          GPUI renderer (batched text runs, images, search overlay)
 ```
+
+</details>
 
 ## License
 

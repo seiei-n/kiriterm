@@ -1,153 +1,128 @@
-# KiriTerm — GPUI 製 iTerm2 互換 macOS ターミナルエミュレータ
+<p align="center">
+  <img src="assets/icon-1024.png" width="120" height="120" alt="KiriTerm icon" />
+</p>
 
-*[English README](README.md)*
+<h1 align="center">KiriTerm</h1>
 
-GPUI (Zed の UI フレームワーク) と [rio-vt](https://crates.io/crates/rio-vt) で作った、
-iTerm2 互換プロトコルに対応する macOS 向けターミナルエミュレータです。
+<p align="center">
+  <strong>GPUI 製・iTerm2 互換の高速 macOS ターミナルエミュレータ。</strong><br />
+  <sub><em>Kiri（霧 / 切り）</em> — すりガラスの透過とシャープなペイン分割。<a href="https://www.gpui.rs/">GPUI</a> と <a href="https://crates.io/crates/rio-vt">rio-vt</a> で構築。</sub>
+</p>
 
-## 既存実装の調査結果（作る前に調べたこと）
+<p align="center">
+  <a href="https://github.com/seiei-n/kiriterm/actions/workflows/ci.yml"><img src="https://github.com/seiei-n/kiriterm/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-black?logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon" />
+  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-DEA584?logo=rust&logoColor=white" alt="Rust + GPUI" />
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue" alt="License" /></a>
+</p>
 
-GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロトコルまで対応したものはありませんでした**。
+<p align="center">
+  <a href="#主な機能">主な機能</a> •
+  <a href="#クイックスタート">クイックスタート</a> •
+  <a href="#設定">設定</a> •
+  <a href="#キーバインド">キーバインド</a> •
+  <a href="README.md">English</a>
+</p>
 
-| プロジェクト | 内容 | iTerm2 互換 |
-|---|---|---|
-| [torneos/gpui-term](https://github.com/torneos/gpui-term) | GPUI ウィジェット。alacritty_terminal ベース。マウス・Kitty キーボード・SSH 対応 | OSC 1337 画像 / OSC 133 / `.itermcolors` / iTerm2 キーマップなし |
-| [zortax/gpui-terminal](https://github.com/zortax/gpui-terminal) | GPUI コンポーネント。alacritty_terminal ベース | 選択・スクロールバック未実装。iTerm2 拡張なし |
-| [timwuhaotian/kil](https://github.com/timwuhaotian/kil) | GPUI 製 macOS アプリ。セッション永続化が売り | iTerm2 の代替だが OSC 1337 等は非対応 |
-| [contember/okena](https://github.com/contember/okena) | GPUI Fast 製マルチプレクサ | alacritty_terminal ベース。iTerm2 拡張なし |
-| [danielss-dev/spectra](https://github.com/danielss-dev/spectra) | GPUI 製クロスプラットフォーム端末 | iTerm2 拡張なし |
-| Zed 内蔵ターミナル | GPUI + alacritty_terminal | アプリ内蔵で単体利用不可。iTerm2 拡張なし |
+---
 
-そこで、iTerm2 の画像プロトコル (OSC 1337)・シェル統合マーク (OSC 133)・Sixel/Kitty グラフィックスを
-内蔵する `rio-vt` を VT エンジンに、描画と入力・タブ管理を GPUI で新規実装しました。
+## 主な機能
 
-## 機能
+### iTerm2 からそのまま移行できる互換性
+ワークフローを崩さず乗り換えられます。既存の **iTerm2 プロファイル**（`com.googlecode.iterm2.plist` / `DynamicProfiles/*.json`）の自動取り込み、**`.itermcolors`** カラープリセット、さらに `OSC 1337` / `OSC 133` の独自プロトコル（`imgcat` インライン画像、プロンプトマーク、注釈、バッジ、動的カラー変更、クリップボードキャプチャ、iTerm2 標準キーマップ）まで幅広く対応しています。
 
-### ターミナル
-- 24-bit トゥルーカラー / 256 色 / ANSI 16 色、bold・italic・underline・strikethrough・inverse・dim・hidden
-- 全角文字 (CJK)・絵文字・結合文字・ゼロ幅文字
-- **Nerd Font アイコンの自動フォールバック**（インストール済み Nerd Font を検出。Mono 版を優先）＋ 絵文字・CJK フォールバック
-- スクロールバック (デフォルト 10,000 行)、スクロールバック表示、スクロールバーのクリック／ドラッグで履歴移動
-- マウス選択（クリック / ダブルクリック単語 / トリプルクリック行 / Option+Ctrl ブロック選択）
-- **選択時の自動コピー**（`copy_on_select = true`、デフォルト有効）
-- **カーソル点滅**（`cursor_blink = true`、アクティブペインかつフォーカス中のみタイマー動作。入力・出力でリセット、非フォーカス時は枠線表示）
-- **右クリックコンテキストメニュー**（Copy / Paste / Clear Buffer / Split Vertically / Split Horizontally / Close Pane / Find…。Esc またはメニュー外クリックで閉じる。マウスレポート中のアプリには右クリックをそのまま通知）
-- マウスレポート (X10 / SGR / UTF-8、1000 / 1002 / 1003 / 1006)、オルタネートスクロール
-- クリップボード (Cmd+C / Cmd+V、ブラケットペースト、OSC 52)
-- Cmd+クリックで URL / OSC 8 ハイパーリンクを開く
-- タブ（新規・閉じる・切替・クリックで選択）、ウィンドウタイトル同期
-- **プロファイル**：KiriTerm の `[profiles.*]` に加え、**iTerm2 のプロファイルを自動インポート**
-  - `~/Library/Preferences/com.googlecode.iterm2.plist` の `New Bookmarks` と
-    `~/Library/Application Support/iTerm2/DynamicProfiles/*.json` を読み込み
-  - フォント（PostScript 名を CoreText でファミリ名に解決、サイズも反映）、配色（プロファイル内の色定義
-    または `ColorPresets/<名前>.itermcolors`）、スクロールバック、Option キー設定、カーソル点滅、
-    選択時コピー、バッジ、作業ディレクトリ、カスタムコマンドを反映
-  - iTerm2 の tmux コントロールモード (`tmux -CC ...`) は **tmux ネイティブ統合** として動作
-  - `--profile <NAME>` で初期プロファイルを指定、`--list-profiles` で一覧表示、右クリックメニューの
-    「New Tab: <プロファイル名>」からそのプロファイルで新規タブを開けます
-  - 新しいタブ・分割ペインはアクティブなペインのプロファイルを引き継ぎます
-- **tmux ネイティブ統合 (`tmux -CC`)**：tmux の control mode を検出し、tmux のウィンドウをネイティブのタブ、
-  ペインをネイティブの分割ペインとしてミラー（他の通常タブはそのまま保持）
-  - 既存セッションへアタッチした際も `capture-pane -p -e` で既存の画面・スクロールバック・カーソル位置を復元
-  - `%layout-change` を解析して分割構成・比率を同期、`%output` を各ペインの端末エミュレータへ供給
-  - キー入力・ペースト・IME は `send-keys -H` で tmux へ、`Cmd+T` は `new-window`、`Cmd+D` / `Cmd+Shift+D` は
-    `split-window -h/-v`、`Cmd+W` は `kill-pane` / `kill-window`、タブ・ペイン切替は `select-window` / `select-pane`
-  - ウィンドウサイズ変更は `refresh-client -C` で tmux に通知
-  - tmux 終了時は元のシェルに戻る（プロファイルのコマンドとして起動した場合はそのタブだけ閉じる）
-- **複数ウィンドウ (`Cmd+N`)**：アクティブウィンドウの作業ディレクトリを引き継いで独立したウィンドウを開き、グローバルホットキーも全ウィンドウで共有して動作
-- **設定画面 (Cmd+, / `--settings`)**：シンプルなオーバーレイ UI で
-  テーマ / フォント / フォントサイズ / 行間 / パディング / スクロールバック / 既定プロファイル / ホットキー /
-  背景の不透明度・ブラー / カーソル点滅 / 選択時コピー / Option as Meta を変更可能。変更は即座に反映され
-  `~/.config/kiriterm/config.toml` に保存されます（Esc・Done・背景クリックで閉じる）
-- **背景の透過・ブラー**：設定画面の Opacity（20%〜100%）と Blur、または `background_opacity` / `background_blur`、
-  `--opacity 0.8 --blur` で指定。ウィンドウが半透明になり、Blur 有効時は背後がぼかされます（macOS の NSVisualEffectView）
-- **ホットキーウィンドウ**：`hotkey = "alt+space"`（または `--hotkey "cmd+alt+g"`）でグローバルホットキーを登録。
-  押すたびにウィンドウの表示／非表示をトグル（アクティブならアプリを隠し、非アクティブなら前面に呼び出す）
-- **分割ペイン**（Cmd+D で左右、Cmd+Shift+D で上下に分割。**罫線をドラッグして比率を変更**（8%〜92%）。Cmd+Option+矢印 / Cmd+[ ] でペイン間移動、Cmd+W でアクティブペインを閉じる。アクティブペインは枠線とカーソルで表示。シェルが終了したペインは自動で閉じて残りにフォーカス）
-- **検索 (Cmd+F)**：スクロールバック全体を正規表現検索（大文字を含まなければ大文字小文字を無視）、全マッチをハイライト、現在のマッチを強調表示して自動スクロール、`n/m` 件数表示、IME 入力対応
-- 日本語 IME 入力（未確定文字列はカーソル位置に下線付きでインライン表示し、確定時に PTY へ送出）
-- フォーカスレポート (mode 1004)、Kitty キーボードプロトコル（CSI u / イベント種別 / 代替キー）、アプリカーソル / テンキーモード
+### ネイティブ `tmux -CC` コントロールモード統合
+`tmux -CC` を実行すると、tmux のウィンドウをネイティブタブ、分割をネイティブペインとしてシームレスにミラーします（他の通常タブはそのまま維持）。既存セッションにアタッチした際も、`capture-pane -p -e` により既存の画面・スクロールバック・ANSI 色・カーソル位置を自動で復元します。
 
-### iTerm2 互換
-| 機能 | 状態 |
+### GPU アクセラレーション描画と操作感
+Zed の [GPUI](https://www.gpui.rs/) フレームワークをベースに、PTY バッチ読み取り・オンデマンド点滅制御・二分探索ベースの検索ハイライトで軽快に動作します：
+- **24-bit トゥルーカラー**、bold / italic / 波下線 / 打ち消し線 / dim / inverse
+- **Nerd Font 自動フォールバック**（Mono 版優先）＋ 絵文字・CJK 全角文字のグリッド整列
+- **日本語 IME インライン入力**（カーソル位置に未確定文字列を下線・キャレット付きで表示）
+- **すりガラス透過・ブラー**（`NSVisualEffectView`）を設定画面からリアルタイム調整
+- **インライン画像**: `OSC 1337`（単発 / マルチパート）、Sixel、Kitty グラフィックス
+
+### モダンな macOS デスクトップ体験
+- **複数ウィンドウ (`Cmd+N`)**、タブ、**罫線ドラッグで比率変更できる分割ペイン**
+- **GUI 設定オーバーレイ (`Cmd+,`)** — テーマ・フォント・不透明度・ブラー・ホットキー・プロファイルを即座に反映
+- **グローバルホットキーウィンドウ**（`alt+space` 等）でどこからでも表示／非表示をトグル
+- **スクロールバック正規表現検索 (`Cmd+F`)**（IME 対応・件数表示・自動スクロール）
+- **macOS ネイティブ通知**（`OSC 9` / `OSC 777`）と **Dock バウンス＋裏タブ通知ドット**（`RequestAttention`）
+
+<details>
+<summary><strong>対応プロトコル・iTerm2 互換機能一覧</strong></summary>
+
+| 機能 / プロトコル | 対応内容 |
 |---|---|
-| OSC 1337 インライン画像 `File=...` (PNG/JPEG/GIF/WebP/BMP) | ✅ グリッド配置・スクロール追従・リサイズ追従 |
-| OSC 1337 マルチパート転送 `MultipartFile=` / `FilePart=` / `FileEnd` | ✅ 結合して画像表示 |
-| OSC 1337 `SetMark` | ✅ 左端とスクロールバーのマーク表示、Cmd+Up/Down で移動 |
-| OSC 1337 `CurrentDir` | ✅ 作業ディレクトリ追跡・タブ名に反映 |
-| OSC 1337 `RemoteHost` / `SetUserVar` / `ShellIntegrationVersion` | ✅ 保持 |
-| OSC 1337 `ClearScrollback` | ✅ |
-| OSC 1337 `Copy=:base64` | ✅ クリップボードへコピー |
-| OSC 1337 `CopyToClipboard=name` … `EndCopy` | ✅ 間のテキストを画面に出さずクリップボードへ（`\r\n` は `\n` に正規化） |
-| OSC 1337 `AddAnnotation` / `AddHiddenAnnotation` / `AddNote` | ✅ 行末マーカー＋注釈範囲の下線＋ポップアップ（`AddAnnotation` は即表示、Hidden はホバーで表示、Esc で閉じる） |
-| OSC 1337 `Badge=base64` | ✅ 右下にバッジ描画 |
-| OSC 1337 `RequestAttention` | ✅ Dock アイコンバウンス（Critical / Informational / Cancel）＋裏タブ通知ドット表示 |
-| OSC 1337 `HighlightCursorLine=yes/no` | ✅ カーソル行ハイライト |
-| OSC 1337 `CursorShape=n` | ✅ ブロック / バー / 下線 |
-| OSC 1337 `Capabilities` (Feature Reporting) | ✅ `TERM_FEATURES` も設定 |
-| OSC 1337 `SetColors=key=value,...` | ✅ fg / bg / bold / curbg / curfg / selbg / selfg / black〜br_white（`RRGGBB`・`RGB`・`cs:...`・`i:N`）、`tab=` でタブ色（`default` で解除） |
-| OSC 1337 `ReportCellSize` / `ReportVariable` / `StealFocus` | ✅ セルサイズ・主要セッション変数（name/path/columns/rows/width/height）を応答、フォーカス要求 |
-| OSC 9;4 進捗バー | ✅ タブ下部に進捗バー表示（通常 / エラー赤 / 一時停止黄 / 不定） |
-| OSC 133 シェル統合 `A` / `B` / `C` / `D[;exit]` | ✅ プロンプトマーク・終了コード・プロンプトジャンプ |
-| OSC 9 / OSC 777 デスクトップ通知 | ✅ macOS ネイティブ通知を非同期送信 |
-| `.itermcolors` カラープリセット読み込み | ✅ `--theme path.itermcolors` または設定 |
-| iTerm2 デフォルトキーマップ | ✅ Option as Meta、Cmd+←/→ = Ctrl-A/E、Cmd+⌫ = Ctrl-U、Option+←/→ = Esc b/f、Option+⌫ = Ctrl-W |
-| OSC 8 ハイパーリンク | ✅ Cmd+クリックで開く |
-| Sixel / Kitty グラフィックス | ✅ rio-vt 経由で描画 |
-| iTerm2 公式シェル統合スクリプト | ✅ 出力する OSC 133 / 1337 を解釈 |
+| `OSC 1337` インライン画像 (`File=`) | PNG / JPEG / GIF / WebP / BMP、グリッド配置・スクロール／リサイズ追従 |
+| `OSC 1337` マルチパート画像 | `MultipartFile=` / `FilePart=` / `FileEnd` 結合表示 |
+| `OSC 1337` `SetMark` & `OSC 133` `A`/`B`/`C`/`D` | 左端・スクロールバーのマーク表示、`Cmd+↑/↓` ジャンプ、終了コード追跡 |
+| `OSC 1337` `CurrentDir` / `RemoteHost` / `SetUserVar` | 作業ディレクトリ追跡・タブ名同期・セッション変数保持 |
+| `OSC 1337` `Copy` & `CopyToClipboard`…`EndCopy` | クリップボード直接書込・画面出力なしのサイレントキャプチャ |
+| `OSC 1337` `AddAnnotation` / `AddHiddenAnnotation` | 右端マーカー・範囲下線・即時／ホバーポップアップ |
+| `OSC 1337` `SetColors` & `OSC 9;4` 進捗バー | ランタイム配色／タブ色変更、タブ下部の進捗バー表示（通常/エラー/一時停止/不定） |
+| `OSC 1337` `Badge` / `HighlightCursorLine` / `CursorShape` | 右下バッジ、カーソル行ハイライト、ブロック/バー/下線カーソル |
+| `OSC 1337` `Capabilities` / `ReportCellSize` / `ReportVariable` / `StealFocus` | Feature Reporting・セルサイズ／変数応答（`TERM_PROGRAM=iTerm.app`） |
+| `OSC 1337` `RequestAttention` & `OSC 9` / `777` | Dock バウンス（Critical / Informational / Cancel）、裏タブ通知ドット、macOS 通知 |
+| `OSC 8` / `OSC 52` / Kitty キーボード / マウス | `Cmd+クリック` リンク、クリップボード連携、CSI u、X10/SGR/UTF-8 マウス、ブラケットペースト |
+| Sixel / Kitty グラフィックス | `rio-vt` 経由でネイティブ描画 |
 
-### 未対応（今後の余地）
-- tmux のステータスバーやコピーモード UI 自体のネイティブ化
+</details>
 
-## ビルドと実行
+---
 
-必要環境: macOS 14+ / Apple Silicon、Rust 1.100（`rust-toolchain.toml` で固定）、Xcode と Metal Toolchain
-（`xcodebuild -downloadComponent MetalToolchain`）。
+## クイックスタート
+
+### 必要環境
+- **macOS 14+**（Apple Silicon）
+- **Rust**（[`rust-toolchain.toml`](rust-toolchain.toml) で指定）
+- **Xcode** ＋ **Metal Toolchain**（`xcodebuild -downloadComponent MetalToolchain`）
+
+### ビルドとインストール
 
 ```sh
-cargo run                          # ログインシェルを起動
-cargo run -- --theme ~/Downloads/SolarizedDark.itermcolors
-cargo run -- --command /bin/bash script.sh
-cargo run -- -d ~/src              # 作業ディレクトリを指定
+git clone https://github.com/seiei-n/kiriterm.git
+cd kiriterm
 
-cargo test                         # ユニット・E2E・tmux統合テスト (56件)
-scripts/bundle.sh release          # target/KiriTerm.app を生成 (アイコン同梱、デフォルト ad-hoc 署名)
-open target/KiriTerm.app
-cp -R target/KiriTerm.app /Applications/   # /Applications へ配置
+# KiriTerm.app をビルドして /Applications へ配置
+scripts/bundle.sh release
+cp -R target/KiriTerm.app /Applications/
+
+# 任意: `kiriterm` コマンドを PATH に通す
+mkdir -p ~/.local/bin
+printf '#!/bin/sh\nexec "/Applications/KiriTerm.app/Contents/MacOS/kiriterm" "$@"\n' > ~/.local/bin/kiriterm
+chmod +x ~/.local/bin/kiriterm
 ```
 
-### 署名・公証（配布する場合）
+### ソースから直接起動
+
+```sh
+cargo run
+cargo run -- --opacity 0.85 --blur
+cargo run -- --theme ~/Downloads/SolarizedDark.itermcolors
+cargo run -- -d ~/src
+```
+
+### 署名・公証（配布用）
+
 ```sh
 CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
 NOTARY_PROFILE="kiriterm-notary" \
 scripts/release.sh
 ```
-`NOTARY_PROFILE` は事前に `xcrun notarytool store-credentials <profile> --apple-id ... --team-id ... --password ...` で作成します。
-証明書がない場合は ad-hoc 署名のままビルドされ、ローカル利用に限定されます。
 
-### コマンドラインオプション
-```
---profile <NAME>              最初のタブで使うプロファイル (KiriTerm / iTerm2)
---list-profiles               利用可能なプロファイル一覧 (iTerm2 のものも含む)
---hotkey <COMBO>              ウィンドウ表示切替のグローバルホットキー (例: 'alt+space')
---settings                    起動時に設定画面を開く
---opacity <0.2-1.0>           背景の不透明度（半透明ウィンドウ）
---blur                        背景をぼかす（すりガラス）
---theme <NAME|PATH>           テーマ名 (iterm2-dark) または .itermcolors ファイル
---font-family <NAME>          等幅フォント (デフォルト: Menlo)
---font-size <PX>              フォントサイズ (デフォルト: 13)
--d, --working-directory <DIR> 開始ディレクトリ
--e, --command <CMD> [ARGS...] シェルの代わりにコマンドを実行
--h, --help / -V, --version
-```
+---
 
-### 設定ファイル `~/.config/kiriterm/config.toml`
+## 設定
+
+**GUI 設定画面 (`Cmd+,`)** または `~/.config/kiriterm/config.toml` で設定できます：
+
 ```toml
 font_family = "Menlo"            # 例: "FiraCode Nerd Font Mono"
-font_fallbacks = []              # Nerd Font は自動検出。追加のフォールバック
+font_fallbacks = []              # インストール済み Nerd Font は自動検出
 font_size = 13.0
 line_height = 1.25
-theme = "iterm2-dark"            # または "~/Downloads/Foo.itermcolors"
+theme = "iterm2-dark"            # または .itermcolors ファイルのパス
 option_as_meta = true
 scrollback = 10000
 shell_integration = true
@@ -156,91 +131,111 @@ cursor_blink = true
 copy_on_select = true
 default_directory = "~/src"
 padding = 8.0
-use_iterm2_profiles = true      # iTerm2 のプロファイルを自動インポート
-profile = "default"             # 既定プロファイル（iTerm2 の名前も指定可）
-hotkey = "alt+space"            # グローバルホットキーでウィンドウ表示切替（未指定なら無効）
-background_opacity = 1.0        # 背景の不透明度 (0.2〜1.0)
-background_blur = false         # 背景をぼかす
+use_iterm2_profiles = true       # iTerm2 プロファイルを自動インポート
+profile = "default"              # 既定プロファイル（KiriTerm / iTerm2 名）
+hotkey = "alt+space"             # グローバルホットキー（任意）
+background_opacity = 0.90        # 0.2〜1.0
+background_blur = true           # すりガラスブラー
 
-# 名前付きプロファイル（指定した項目だけトップレベル設定を上書き）
 [profiles.dev]
 font_family = "FiraCode Nerd Font Mono"
 font_size = 15.0
 theme = "~/Downloads/SolarizedDark.itermcolors"
-shell = "/bin/zsh"
 scrollback = 20000
-option_as_meta = true
-copy_on_select = true
-cursor_blink = true
 default_directory = "~/src"
-# command = ["/usr/bin/vim"]    # シェルの代わりに実行するコマンド
 ```
+
+<details>
+<summary><strong>コマンドラインオプション</strong></summary>
+
+```text
+--profile <NAME>              最初のタブで使うプロファイル（KiriTerm / iTerm2）
+--list-profiles               利用可能なプロファイル一覧（iTerm2 含む）
+--hotkey <COMBO>              ウィンドウ表示切替のグローバルホットキー（例: 'alt+space'）
+--settings                    起動時に設定画面を開く
+--opacity <0.2-1.0>           背景の不透明度
+--blur                        半透明ウィンドウの背景をぼかす
+--theme <NAME|PATH>           テーマ名または .itermcolors ファイルパス
+--font-family <NAME>          等幅フォント名
+--font-size <PX>              フォントサイズ（px）
+-d, --working-directory <DIR> 開始ディレクトリ
+-e, --command <CMD> [ARGS...] シェルの代わりにコマンドを実行
+-h, --help / -V, --version
+```
+
+</details>
+
+---
 
 ## キーバインド
+
 | キー | 動作 |
 |---|---|
-| Cmd+N | 新規ウィンドウ |
-| Cmd+T | 新規タブ |
-| Cmd+D / Cmd+Shift+D | アクティブペインを左右 / 上下に分割 |
-| Cmd+W | アクティブペインを閉じる（最後のペインならタブを閉じる） |
-| Cmd+Shift+W | タブを閉じる |
-| Cmd+Option+←→↑↓ | 方向指定でペイン間を移動 |
-| Cmd+[ / Cmd+] | 前 / 次のペイン |
-| Cmd+Shift+[ / ] | 前 / 次のタブ |
-| Cmd+1..9 | タブ選択 |
-| Cmd+C / Cmd+V | コピー / ペースト（ブラケットペースト対応） |
-| Cmd+K | バッファ（画面 + スクロールバック）をクリア |
-| Cmd+F | 検索バーを開く（Enter / ↓ / Cmd+G = 次、Shift+Enter / ↑ / Cmd+Shift+G = 前、Esc = 閉じる） |
-| Cmd+, | 設定画面を開く |
-| Cmd+= / Cmd+- / Cmd+0 | フォント拡大 / 縮小 / リセット |
-| Cmd+↑ / Cmd+↓ | 前 / 次のプロンプトマークへジャンプ |
-| Cmd+← / Cmd+→ | 行頭 / 行末へ (Ctrl-A / Ctrl-E) |
-| Cmd+⌫ | カーソルより前を行頭まで削除 (Ctrl-U) |
-| Option+← / Option+→ | 単語単位で移動 (Esc b / Esc f) |
-| Option+⌫ | 単語削除 (Ctrl-W) |
-| Shift+Enter | 改行を挿入 (ESC CR、Claude Code 等の TUI 向け) |
-| Ctrl+Tab / Ctrl+Shift+Tab | タブ切替 |
+| `Cmd+N` | 新規ウィンドウ |
+| `Cmd+T` | 新規タブ |
+| `Cmd+D` / `Cmd+Shift+D` | ペインを左右 / 上下に分割 |
+| `Cmd+W` / `Cmd+Shift+W` | アクティブペインを閉じる / タブを閉じる |
+| `Cmd+Option+矢印` | 方向指定でペイン移動 |
+| `Cmd+[` / `Cmd+]` | 前 / 次のペイン |
+| `Cmd+Shift+[` / `]` ・ `Ctrl+Tab` | 前 / 次のタブ |
+| `Cmd+1..9` | タブ選択 |
+| `Cmd+F` | 正規表現検索（`Enter`/`↓`/`Cmd+G` 次、`Shift+Enter`/`↑`/`Cmd+Shift+G` 前） |
+| `Cmd+,` | 設定オーバーレイ |
+| `Cmd+C` / `Cmd+V` | コピー / ペースト（ブラケットペースト対応） |
+| `Cmd+K` | 画面＋スクロールバックをクリア |
+| `Cmd+=` / `Cmd+-` / `Cmd+0` | フォント拡大 / 縮小 / リセット |
+| `Cmd+↑` / `Cmd+↓` | 前 / 次のプロンプトマークへジャンプ |
+| `Cmd+←` / `Cmd+→` / `Cmd+⌫` | 行頭 (`Ctrl-A`) / 行末 (`Ctrl-E`) / 行頭まで削除 (`Ctrl-U`) |
+| `Option+←` / `Option+→` / `Option+⌫` | 単語移動 (`Esc b` / `Esc f`) / 単語削除 (`Ctrl-W`) |
+| `Shift+Enter` | 改行挿入（`ESC CR`、Claude Code 等の TUI 向け） |
+
+---
 
 ## シェル統合
-- **zsh**: 起動時に自動で組み込み（`~/.config/kiriterm/shell-integration/zsh-zdotdir/.zshenv` を `ZDOTDIR`
-  経由で読み込み、ユーザーの `.zshenv` / `.zprofile` / `.zshrc` はそのまま実行）。dotfiles は変更しません。
-- **bash**: `~/.config/kiriterm/shell-integration/kiriterm.bash` を `~/.bashrc` から `source`
-- **fish**: `~/.config/kiriterm/shell-integration/kiriterm.fish` を `config.fish` から `source`
-- iTerm2 公式の `iterm2_shell_integration.zsh` を source しても動作します。
 
-シェルには `TERM_PROGRAM=iTerm.app` / `LC_TERMINAL=iTerm2` / `TERM_FEATURES` を設定するため、
-iTerm2 を検出して動作を変えるツール（imgcat など）もそのまま動きます。
+- **zsh**: `ZDOTDIR` 経由で自動読み込み（ユーザーの dotfiles は変更しません）。
+- **bash**: `~/.bashrc` に `source ~/.config/kiriterm/shell-integration/kiriterm.bash` を追加。
+- **fish**: `~/.config/fish/config.fish` に `source ~/.config/kiriterm/shell-integration/kiriterm.fish` を追加。
+- iTerm2 公式のシェル統合スクリプトもそのまま動作します。
 
-## 構成
+---
+
+## 開発・構成
+
+```sh
+cargo test   # ユニット・GPUI E2E・実 tmux 統合テスト（56 件）
 ```
+
+<details>
+<summary><strong>ディレクトリ構成</strong></summary>
+
+```text
 src/
-  main.rs             エントリポイント、CLI、アクション、メニュー、ウィンドウ生成
-  macos.rs            macOS ネイティブ通知（OSC 9 / 777）と Dock アテンション
+  main.rs              エントリポイント、CLI、アクション、メニュー、ウィンドウ生成
+  macos.rs             macOS ネイティブ通知（OSC 9 / 777）と Dock アテンション
   app/
-    mod.rs            ルートビュー（AppView、タブ/ペイン/キー/マウス/IME、共有ホットキー）
-    layout.rs         分割レイアウトツリー（LayoutNode）・Tab・Pane
-    profile.rs        プロファイル解決・フォントフォールバック検出・設定選択肢
-    tmux_ui.rs        tmux -CC 統合（タブ分離・アタッチ時画面復元・イベント処理）
-    search.rs         端末内正規表現検索（Cmd+F）
-    settings.rs       GUI 設定オーバーレイ（Cmd+,）
-    render_ui.rs      タブバー・右クリックメニュー・分割ペイン描画
-    tests.rs          GPUI E2E / 統合テスト
-  config.rs           設定ファイル
-  theme.rs            テーマと .itermcolors パーサ
-  iterm2.rs           OSC 1337 / OSC 133 / OSC 9 のストリーミングフィルタ（順序保持）
-  iterm_profiles.rs   iTerm2 プロファイルのインポート（plist / DynamicProfiles / フォント解決）
-  hotkey.rs           グローバルホットキー文字列のパース
-  tmux.rs             tmux control mode プロトコル・レイアウト文字列のパーサ
-  shell_integration.rs 組み込みシェル統合スクリプトのインストールと zsh ブートストラップ
+    mod.rs             ルートビュー（AppView、タブ/ペイン/入力/IME、共有ホットキー）
+    layout.rs          分割レイアウトツリー（LayoutNode）・Tab・Pane
+    profile.rs         プロファイル解決・Nerd Font フォールバック検出
+    tmux_ui.rs         tmux -CC 統合（タブ分離・アタッチ時画面復元）
+    search.rs          端末内正規表現検索（Cmd+F）
+    settings.rs        GUI 設定オーバーレイ（Cmd+,）
+    render_ui.rs       タブバー・右クリックメニュー・分割ペイン描画
+    tests.rs           GPUI E2E / 実 tmux 統合テスト
+  config.rs            TOML 設定読み書き
+  theme.rs             テーマと .itermcolors パーサ
+  iterm2.rs            順序保持ストリーミング OSC 1337 / 133 / 9 フィルタ
+  iterm_profiles.rs    iTerm2 plist / DynamicProfiles インポート＆CoreText 解決
+  hotkey.rs            グローバルホットキー文字列パーサ
+  tmux.rs              tmux control mode プロトコル・レイアウトパーサ
+  shell_integration.rs 組み込みシェル統合スクリプト配置・zsh ブートストラップ
   term/
-    mod.rs            セッション（PTY バッチ読み取り、rio-vt、点滅制御、イベント処理、マウス、キー入力、画像）
-    input.rs          GPUI Keystroke → xterm / iTerm2 / Kitty キーエンコード
-    render.rs         GPUI 描画（セル、テキスト、カーソル、検索二分探索、画像、マーク、スクロールバー）
-shell-integration/    zsh / bash / fish 用スクリプト
-scripts/bundle.sh     KiriTerm.app 生成（アイコン・Info.plist・署名）
-scripts/release.sh    release ビルド＋署名＋任意で公証
-assets/               アプリアイコン (icon-1024.png / AppIcon.icns)
+    mod.rs             PTY セッション（バッチ読取・rio-vt・オンデマンド点滅）
+    input.rs           GPUI Keystroke → xterm / iTerm2 / Kitty エンコーダ
+    render.rs          GPUI 描画（テキストラン結合・画像・検索二分探索）
 ```
+
+</details>
 
 ## ライセンス
 
