@@ -272,12 +272,17 @@ pub fn paint_terminal(
     preedit: Option<&str>,
     search: Option<SearchOverlay<'_>>,
     hovered_annotation: Option<usize>,
+    background_alpha: f32,
     focused: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
     let theme = session.theme.clone();
-    window.paint_quad(fill(bounds, hsla(theme.background)));
+    let background = Hsla {
+        a: background_alpha.clamp(0.0, 1.0),
+        ..hsla(theme.background)
+    };
+    window.paint_quad(fill(bounds, background));
 
     if let Some(error) = session.error.clone() {
         paint_message(&error, bounds, metrics, hsla(theme.ansi[1]), window, cx);

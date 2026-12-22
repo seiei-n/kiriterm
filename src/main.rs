@@ -54,6 +54,8 @@ OPTIONS:
     --hotkey <COMBO>            Global hotkey to show/hide the window
                                 (e.g. 'alt+space', 'cmd+alt+g')
     --settings                  Open the settings overlay on launch
+    --opacity <0.2-1.0>         Terminal background opacity (translucent window)
+    --blur                      Blur the content behind the window
     --theme <NAME|PATH>         Theme name (iterm2-dark) or a path to an
                                 iTerm2 .itermcolors color preset
     --font-family <NAME>        Monospace font family (default: Menlo)
@@ -150,6 +152,12 @@ fn main() {
             }
             "--settings" => {
                 cli.open_settings = true;
+            }
+            "--opacity" => {
+                cli.background_opacity = args.next().and_then(|s| s.parse::<f32>().ok());
+            }
+            "--blur" => {
+                cli.background_blur = Some(true);
             }
             "--theme" => {
                 cli.theme = args.next();

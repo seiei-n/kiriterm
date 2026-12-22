@@ -309,6 +309,8 @@ pub struct CliOptions {
     pub profile: Option<String>,
     pub hotkey: Option<String>,
     pub open_settings: bool,
+    pub background_opacity: Option<f32>,
+    pub background_blur: Option<bool>,
 }
 
 /// Resolved profile: everything needed to spawn and render a pane.
@@ -594,6 +596,12 @@ impl AppView {
         if let Some(hotkey) = &cli.hotkey {
             config.hotkey = Some(hotkey.clone());
         }
+        if let Some(opacity) = cli.background_opacity {
+            config.background_opacity = opacity.clamp(0.2, 1.0);
+        }
+        if let Some(blur) = cli.background_blur {
+            config.background_blur = blur;
+        }
         let available_fonts = cx.text_system().all_font_names();
         let font_choices = build_font_choices(&available_fonts, config.font_family.as_deref());
         let theme_choices = build_theme_choices(config.theme.as_deref());
@@ -740,6 +748,7 @@ impl AppView {
         self._subscriptions.push(sub_in);
         self._subscriptions.push(sub_out);
         self.window_handle = Some(window.window_handle());
+        window.set_background_appearance(self.window_background_appearance());
         // Forward global hotkey presses to the foreground executor; the
         // dedicated thread keeps listening even while the app is hidden, and
         // the shared atomic lets the settings UI re-register hotkeys later.
@@ -801,8 +810,31 @@ impl AppView {
         }
     }
 
+    fn window_background_appearance(&self) -> gpui::WindowBackgroundAppearance {
+        use gpui::WindowBackgroundAppearance;
+        if self.config.background_blur {
+            WindowBackgroundAppearance::Blurred
+        } else if self.config.background_opacity < 0.999 {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
+        }
+    }
+
+    fn step_background_opacity(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let value = (self.config.background_opacity + delta).clamp(0.2, 1.0);
+        self.config.background_opacity = (value * 100.0).round() / 100.0;
+        self.apply_config_change(window, cx);
+    }
+
+    fn toggle_background_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.background_blur = !self.config.background_blur;
+        self.apply_config_change(window, cx);
+    }
+
     /// Apply the current config to all panes and persist it.
     fn apply_config_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.set_background_appearance(self.window_background_appearance());
         if !cfg!(test) {
             if let Err(err) = self.config.save() {
                 eprintln!("gpterm: failed to save config: {err:#}");
@@ -2851,7 +2883,7 @@ impl AppView {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .min_h(px(34.0))
+                .min_h(px(30.0))
                 .child(div().text_sm().text_color(text_color).child(label.to_string()))
                 .child(controls)
         };
@@ -2986,6 +3018,26 @@ impl AppView {
                 this.toggle_copy_on_select(window, cx);
             }),
         );
+        let blur_on = self.config.background_blur;
+        let opacity_dec = settings_button(("set-dec", 8), "−", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.step_background_opacity(-0.05, window, cx);
+        }));
+        let opacity_inc = settings_button(("set-inc", 8), "+", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.step_background_opacity(0.05, window, cx);
+        }));
+        let blur_btn = settings_button(
+            ("set-toggle", 3),
+            if blur_on { "On" } else { "Off" },
+            if blur_on { accent } else { btn_bg },
+            hover_bg,
+            if blur_on { on_text } else { text_color },
+            cx.listener(|this, _e: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.toggle_background_blur(window, cx);
+            }),
+        );
         let meta_btn = settings_button(
             ("set-toggle", 2),
             if meta_on { "On" } else { "Off" },
@@ -3004,10 +3056,10 @@ impl AppView {
             .relative()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_0()
             .w(px(560.0))
             .px_5()
-            .py_4()
+            .py_3()
             .rounded_lg()
             .border_1()
             .border_color(border)
@@ -3019,7 +3071,7 @@ impl AppView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .mb_2()
+                    .mb_1()
                     .child(div().text_lg().text_color(text_color).child("Settings"))
                     .child(settings_button(
                         ("settings-done", 0),
@@ -3043,6 +3095,8 @@ impl AppView {
             .child(row("Scrollback", stepper(format!("{} lines", self.config.scrollback), sb_dec.into_any_element(), sb_inc.into_any_element())))
             .child(row("Default profile", stepper(profile_display, prof_prev.into_any_element(), prof_next.into_any_element())))
             .child(row("Hotkey", stepper(hotkey_display, hk_prev.into_any_element(), hk_next.into_any_element())))
+            .child(row("Opacity", stepper(format!("{:.0}%", self.config.background_opacity * 100.0), opacity_dec.into_any_element(), opacity_inc.into_any_element())))
+            .child(row("Blur", blur_btn.into_any_element()))
             .child(row("Cursor blink", blink_btn.into_any_element()))
             .child(row("Copy on select", copy_btn.into_any_element()))
             .child(row("Option as Meta", meta_btn.into_any_element()))
@@ -3472,6 +3526,7 @@ impl AppView {
         let font_size = px(profile.font_size);
         let line_height = profile.line_height;
         let padding = profile.padding;
+        let background_alpha = self.config.background_opacity.clamp(0.2, 1.0);
         let bounds_store = self
             .pane_bounds
             .entry(pane_id)
@@ -3536,6 +3591,7 @@ impl AppView {
                         preedit.as_deref(),
                         overlay,
                         hovered_annotation,
+                        background_alpha,
                         focused,
                         window,
                         cx,
@@ -3823,7 +3879,6 @@ impl Render for AppView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme.background.to_hex()))
             .text_color(rgb(theme.foreground.to_hex()))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -5295,6 +5350,20 @@ mod tests {
             view.tabs[0].active_session().read(cx).cursor_blink
         });
         assert!(!blink);
+
+        // Background opacity and blur settings.
+        vcx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.step_background_opacity(-0.2, window, cx);
+                view.toggle_background_blur(window, cx);
+            });
+        })
+        .unwrap();
+        let (opacity, blur) = view.read_with(&vcx, |view, _| {
+            (view.config.background_opacity, view.config.background_blur)
+        });
+        assert!((opacity - 0.8).abs() < 0.001, "opacity {opacity}");
+        assert!(blur);
 
         // Hotkey cycles through the preset list.
         vcx.update_window(handle, |_, window, cx| {

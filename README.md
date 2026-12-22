@@ -53,8 +53,10 @@ GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロ
   - tmux 終了時は元のシェルに戻る（プロファイルのコマンドとして起動した場合はウィンドウを閉じる）
 - **設定画面 (Cmd+, / `--settings`)**：シンプルなオーバーレイUIで
   テーマ / フォント / フォントサイズ / 行間 / パディング / スクロールバック / 既定プロファイル / ホットキー /
-  カーソル点滅 / 選択時コピー / Option as Meta を変更可能。変更は即座に反映され
+  背景の不透明度・ブラー / カーソル点滅 / 選択時コピー / Option as Meta を変更可能。変更は即座に反映され
   `~/.config/gpterm/config.toml` に保存されます（Esc・Done・背景クリックで閉じる）
+- **背景の透過・ブラー**：設定画面の Opacity（20%〜100%）と Blur、または `background_opacity` / `background_blur`、
+  `--opacity 0.8 --blur` で指定。ウィンドウが半透明になり、Blur 有効時は背後がぼかされます（macOS の NSVisualEffectView）
 - **ホットキーウィンドウ**：`hotkey = "alt+space"`（または `--hotkey "cmd+alt+g"`）でグローバルホットキーを登録。
   押すたびにウィンドウの表示／非表示をトグル（アクティブならアプリを隠し、非アクティブなら前面に呼び出す）
 - **分割ペイン**（Cmd+D で左右、Cmd+Shift+D で上下に分割。**罫線をドラッグして比率を変更**（8%〜92%）。Cmd+Option+矢印 / Cmd+[ ] でペイン間移動、Cmd+W でアクティブペインを閉じる。アクティブペインは枠線とカーソルで表示。シェルが終了したペインは自動で閉じて残りにフォーカス）
@@ -128,6 +130,8 @@ scripts/release.sh
 --list-profiles               利用可能なプロファイル一覧 (iTerm2 のものも含む)
 --hotkey <COMBO>              ウィンドウ表示切替のグローバルホットキー (例: 'alt+space')
 --settings                    起動時に設定画面を開く
+--opacity <0.2-1.0>           背景の不透明度（半透明ウィンドウ）
+--blur                        背景をぼかす（すりガラス）
 --theme <NAME|PATH>           テーマ名 (iterm2-dark) または .itermcolors ファイル
 --font-family <NAME>          等幅フォント (デフォルト: Menlo)
 --font-size <PX>              フォントサイズ (デフォルト: 13)
@@ -154,6 +158,8 @@ padding = 8.0
 use_iterm2_profiles = true      # iTerm2 のプロファイルを自動インポート
 profile = "default"             # 既定プロファイル（iTerm2 の名前も指定可）
 hotkey = "alt+space"            # グローバルホットキーでウィンドウ表示切替（未指定なら無効）
+background_opacity = 1.0        # 背景の不透明度 (0.2〜1.0)
+background_blur = false         # 背景をぼかす
 
 # 名前付きプロファイル（指定した項目だけトップレベル設定を上書き）
 [profiles.dev]

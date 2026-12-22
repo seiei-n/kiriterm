@@ -85,6 +85,11 @@ pub struct Config {
     /// "cmd+alt+g". Disabled when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hotkey: Option<String>,
+    /// Terminal background opacity (0.2..=1.0). Values below 1 make the
+    /// window translucent.
+    pub background_opacity: f32,
+    /// Blur the content behind the window (frosted glass).
+    pub background_blur: bool,
 }
 
 impl Default for Config {
@@ -107,6 +112,8 @@ impl Default for Config {
             profiles: HashMap::new(),
             use_iterm2_profiles: true,
             hotkey: None,
+            background_opacity: 1.0,
+            background_blur: false,
         }
     }
 }
@@ -238,5 +245,7 @@ mod tests {
         assert_eq!(parsed.profile, "dev");
         assert_eq!(parsed.profiles["dev"].font_size, Some(18.0));
         assert_eq!(parsed.profiles["dev"].shell.as_deref(), Some("/bin/zsh"));
+        assert_eq!(parsed.background_opacity, 1.0);
+        assert!(!parsed.background_blur);
     }
 }
