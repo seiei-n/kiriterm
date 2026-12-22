@@ -51,6 +51,10 @@ GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロ
     `split-window -h/-v`、`Cmd+W` は `kill-pane` / `kill-window`、タブ・ペイン切替は `select-window` / `select-pane`
   - ウィンドウサイズ変更は `refresh-client -C` で tmux に通知
   - tmux 終了時は元のシェルに戻る（プロファイルのコマンドとして起動した場合はウィンドウを閉じる）
+- **設定画面 (Cmd+, / `--settings`)**：シンプルなオーバーレイUIで
+  テーマ / フォント / フォントサイズ / 行間 / パディング / スクロールバック / 既定プロファイル / ホットキー /
+  カーソル点滅 / 選択時コピー / Option as Meta を変更可能。変更は即座に反映され
+  `~/.config/gpterm/config.toml` に保存されます（Esc・Done・背景クリックで閉じる）
 - **ホットキーウィンドウ**：`hotkey = "alt+space"`（または `--hotkey "cmd+alt+g"`）でグローバルホットキーを登録。
   押すたびにウィンドウの表示／非表示をトグル（アクティブならアプリを隠し、非アクティブなら前面に呼び出す）
 - **分割ペイン**（Cmd+D で左右、Cmd+Shift+D で上下に分割。**罫線をドラッグして比率を変更**（8%〜92%）。Cmd+Option+矢印 / Cmd+[ ] でペイン間移動、Cmd+W でアクティブペインを閉じる。アクティブペインは枠線とカーソルで表示。シェルが終了したペインは自動で閉じて残りにフォーカス）
@@ -105,6 +109,7 @@ cargo test                         # ユニットテスト (OSC パーサ / .ite
 scripts/bundle.sh release          # target/gpterm.app を生成 (アイコン同梱、デフォルト ad-hoc 署名)
 open target/gpterm.app
 cp -R target/gpterm.app /Applications/   # /Applications へ配置
+ln -sf /Applications/gpterm.app/Contents/MacOS/gpterm ~/.local/bin/gpterm   # gpterm コマンドをPATHへ
 ```
 
 ### 署名・公証（配布する場合）
@@ -122,6 +127,7 @@ scripts/release.sh
 --profile <NAME>              最初のタブで使うプロファイル (gpterm / iTerm2)
 --list-profiles               利用可能なプロファイル一覧 (iTerm2 のものも含む)
 --hotkey <COMBO>              ウィンドウ表示切替のグローバルホットキー (例: 'alt+space')
+--settings                    起動時に設定画面を開く
 --theme <NAME|PATH>           テーマ名 (iterm2-dark) または .itermcolors ファイル
 --font-family <NAME>          等幅フォント (デフォルト: Menlo)
 --font-size <PX>              フォントサイズ (デフォルト: 13)
@@ -234,7 +240,7 @@ assets/               アプリアイコン (icon-1024.png / AppIcon.icns)
   CSI u でエンコードします。
 
 ## テスト
-`cargo test` で 50 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
+`cargo test` で 52 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
 `.itermcolors` パース、設定パース、キーエンコード（iTerm2 キーマップ / Kitty プロトコル）、シェル統合スクリプトに加え、
 GPUI のテストウィンドウ上で実際にキー入力をシミュレートして PTY への入力・エコー・タブ操作・IME の未確定/確定・
 ブラケットペースト、特殊キー（Cmd+←/→、Option+←、Ctrl+Space、矢印、Shift+Tab、Backspace、UTF-8）の
@@ -242,4 +248,5 @@ PTY 到達、検索（ヒストリ全体のマッチ・スクロール・前後�
 E2E テスト、分割ペイン（作成・入力の振り分け・フォーカス移動・閉じる・終了ペインの自動除去）、
 選択時自動コピー、右クリックメニュー、カーソル点滅、`CopyToClipboard`/`EndCopy`、注釈、スクロールバードラッグ、分割罫線のドラッグリサイズ、`SetColors`・セルサイズ/変数レポート・進捗バー、プロファイルの適用と
 iTerm2 プロファイルのパース（plist / DynamicProfiles JSON）、tmux control mode のプロトコル・レイアウト解析、
-実際の tmux を使ったウィンドウ／分割／入力／新規タブ／クローズの統合テストを含みます。
+実際の tmux を使ったウィンドウ／分割／入力／新規タブ／クローズの統合テスト、設定画面の変更適用テストを
+含みます。

@@ -35,6 +35,7 @@ actions!(
         PreviousTab,
         NextTab,
         Find,
+        OpenSettings,
         Quit,
     ]
 );
@@ -52,6 +53,7 @@ OPTIONS:
     --list-profiles             List available profiles (including iTerm2's)
     --hotkey <COMBO>            Global hotkey to show/hide the window
                                 (e.g. 'alt+space', 'cmd+alt+g')
+    --settings                  Open the settings overlay on launch
     --theme <NAME|PATH>         Theme name (iterm2-dark) or a path to an
                                 iTerm2 .itermcolors color preset
     --font-family <NAME>        Monospace font family (default: Menlo)
@@ -146,6 +148,9 @@ fn main() {
             "--hotkey" => {
                 cli.hotkey = args.next();
             }
+            "--settings" => {
+                cli.open_settings = true;
+            }
             "--theme" => {
                 cli.theme = args.next();
             }
@@ -178,7 +183,11 @@ fn main() {
         cx.on_action(|_: &Quit, cx| cx.quit());
         app::bind_keys(cx);
         cx.set_menus([
-            Menu::new("gpterm").items([MenuItem::action("Quit gpterm", Quit)]),
+            Menu::new("gpterm").items([
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("Quit gpterm", Quit),
+            ]),
             Menu::new("Shell").items([
                 MenuItem::action("New Tab", NewTab),
                 MenuItem::action("Close Pane", ClosePane),

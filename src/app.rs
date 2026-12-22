@@ -11,6 +11,8 @@ use gpui::*;
 
 use crate::config::{Config, ProfileConfig};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use crate::shell_integration::{self, Installed};
 use crate::term::input::InputOptions;
 use crate::term::{self, CellMetrics, SearchMatch, SpawnOptions, TerminalSession, render};
@@ -18,7 +20,8 @@ use crate::theme::{Rgb, Theme};
 use crate::tmux::{TmuxEvent, TmuxLayoutNode, TmuxSplitDir};
 use crate::{
     ClearBuffer, ClosePane, CloseTab, Copy, DecreaseFontSize, Find, IncreaseFontSize, NewTab,
-    NextPane, NextTab, Paste, PreviousPane, PreviousTab, ResetFontSize, SplitDown, SplitRight,
+    NextPane, NextTab, OpenSettings, Paste, PreviousPane, PreviousTab, ResetFontSize, SplitDown,
+    SplitRight,
 };
 
 /// Right-click context menu position (window coordinates).
@@ -305,6 +308,7 @@ pub struct CliOptions {
     pub cwd: Option<PathBuf>,
     pub profile: Option<String>,
     pub hotkey: Option<String>,
+    pub open_settings: bool,
 }
 
 /// Resolved profile: everything needed to spawn and render a pane.
@@ -502,6 +506,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-[", PreviousTab, None),
         KeyBinding::new("cmd-shift-]", NextTab, None),
         KeyBinding::new("cmd-f", Find, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-w", ClosePane, None),
         KeyBinding::new("cmd-shift-w", CloseTab, None),
         KeyBinding::new("cmd-d", SplitRight, None),
@@ -542,8 +547,12 @@ pub struct AppView {
     exited_check: bool,
     window_handle: Option<gpui::AnyWindowHandle>,
     _hotkey_manager: Option<GlobalHotKeyManager>,
-    hotkey_id: Option<u32>,
+    hotkey_id: Arc<AtomicU32>,
     tmux: Option<TmuxState>,
+    settings_open: bool,
+    font_choices: Vec<String>,
+    theme_choices: Vec<(String, String)>,
+    hotkey_choices: Vec<Option<String>>,
 }
 
 impl AppView {
@@ -564,11 +573,31 @@ impl AppView {
 
     pub fn new_with_config(
         cli: CliOptions,
-        config: Config,
+        mut config: Config,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Fold CLI overrides into the effective config so the settings UI
+        // shows and persists what is actually in use.
+        if let Some(family) = &cli.font_family {
+            config.font_family = Some(family.clone());
+        }
+        if let Some(size) = cli.font_size {
+            config.font_size = size;
+        }
+        if let Some(theme) = &cli.theme {
+            config.theme = Some(theme.clone());
+        }
+        if let Some(profile) = &cli.profile {
+            config.profile = profile.clone();
+        }
+        if let Some(hotkey) = &cli.hotkey {
+            config.hotkey = Some(hotkey.clone());
+        }
         let available_fonts = cx.text_system().all_font_names();
+        let font_choices = build_font_choices(&available_fonts, config.font_family.as_deref());
+        let theme_choices = build_theme_choices(config.theme.as_deref());
+        let hotkey_choices = build_hotkey_choices(config.hotkey.as_deref());
         let (profiles, default_profile) = build_profiles(&config, &cli, &available_fonts);
         let default_profile_obj = profiles
             .iter()
@@ -590,17 +619,18 @@ impl AppView {
             .cwd
             .clone()
             .or_else(|| default_profile_obj.default_directory.clone());
+        let open_settings = cli.open_settings;
 
         // Register the optional global hotkey (hotkey window toggle).
         let mut hotkey_manager = None;
-        let mut hotkey_id = None;
+        let hotkey_id = Arc::new(AtomicU32::new(0));
         if !cfg!(test) {
-            if let Some(spec) = cli.hotkey.clone().or_else(|| config.hotkey.clone()) {
+            if let Some(spec) = config.hotkey.clone() {
                 match crate::hotkey::parse_hotkey(&spec) {
                     Some(hotkey) => match GlobalHotKeyManager::new() {
                         Ok(manager) => match manager.register(hotkey) {
                             Ok(()) => {
-                                hotkey_id = Some(hotkey.id());
+                                hotkey_id.store(hotkey.id(), Ordering::Relaxed);
                                 hotkey_manager = Some(manager);
                             }
                             Err(err) => {
@@ -645,6 +675,10 @@ impl AppView {
             _hotkey_manager: hotkey_manager,
             hotkey_id,
             tmux: None,
+            settings_open: open_settings,
+            font_choices,
+            theme_choices,
+            hotkey_choices,
         }
     }
 
@@ -706,32 +740,220 @@ impl AppView {
         self._subscriptions.push(sub_in);
         self._subscriptions.push(sub_out);
         self.window_handle = Some(window.window_handle());
-        if let Some(hotkey_id) = self.hotkey_id {
-            // Forward global hotkey presses to the foreground executor; the
-            // dedicated thread keeps listening even while the app is hidden.
-            let (tx, rx) = flume::unbounded::<()>();
-            std::thread::spawn(move || {
-                let receiver = GlobalHotKeyEvent::receiver();
-                while let Ok(event) = receiver.recv() {
-                    if event.id() == hotkey_id
-                        && event.state() == HotKeyState::Pressed
-                        && tx.send(()).is_err()
-                    {
-                        break;
-                    }
+        // Forward global hotkey presses to the foreground executor; the
+        // dedicated thread keeps listening even while the app is hidden, and
+        // the shared atomic lets the settings UI re-register hotkeys later.
+        let hotkey_id = self.hotkey_id.clone();
+        let (tx, rx) = flume::unbounded::<()>();
+        std::thread::spawn(move || {
+            let receiver = GlobalHotKeyEvent::receiver();
+            while let Ok(event) = receiver.recv() {
+                let active = hotkey_id.load(Ordering::Relaxed);
+                if active != 0
+                    && event.id() == active
+                    && event.state() == HotKeyState::Pressed
+                    && tx.send(()).is_err()
+                {
+                    break;
                 }
-            });
-            cx.spawn(async move |this, cx| {
-                while rx.recv_async().await.is_ok() {
-                    if this
-                        .update(cx, |app, cx| app.toggle_hotkey_window(cx))
-                        .is_err()
-                    {
-                        break;
-                    }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while rx.recv_async().await.is_ok() {
+                if this
+                    .update(cx, |app, cx| app.toggle_hotkey_window(cx))
+                    .is_err()
+                {
+                    break;
                 }
-            })
-            .detach();
+            }
+        })
+        .detach();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------
+    // Settings (Cmd+,)
+    // ------------------------------------------------------------------
+
+    fn reregister_hotkey(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        self._hotkey_manager = None;
+        self.hotkey_id.store(0, Ordering::Relaxed);
+        let Some(spec) = self.config.hotkey.clone() else {
+            return;
+        };
+        match crate::hotkey::parse_hotkey(&spec) {
+            Some(hotkey) => match GlobalHotKeyManager::new() {
+                Ok(manager) => match manager.register(hotkey) {
+                    Ok(()) => {
+                        self.hotkey_id.store(hotkey.id(), Ordering::Relaxed);
+                        self._hotkey_manager = Some(manager);
+                    }
+                    Err(err) => eprintln!("gpterm: failed to register hotkey '{spec}': {err}"),
+                },
+                Err(err) => eprintln!("gpterm: failed to initialize global hotkeys: {err}"),
+            },
+            None => eprintln!("gpterm: invalid hotkey '{spec}'"),
+        }
+    }
+
+    /// Apply the current config to all panes and persist it.
+    fn apply_config_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !cfg!(test) {
+            if let Err(err) = self.config.save() {
+                eprintln!("gpterm: failed to save config: {err:#}");
+            }
+        }
+        self.reregister_hotkey();
+        let available = cx.text_system().all_font_names();
+        let (profiles, default_name) = build_profiles(&self.config, &CliOptions::default(), &available);
+        self.profiles = profiles;
+        self.default_profile = default_name;
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                let profile = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.name == pane.profile.name)
+                    .or_else(|| self.profiles.iter().find(|p| p.name == self.default_profile))
+                    .or_else(|| self.profiles.first())
+                    .cloned();
+                if let Some(profile) = profile {
+                    pane.profile = profile.clone();
+                    pane.session.update(cx, |session, cx| {
+                        session.theme = profile.theme.clone();
+                        session.cursor_blink = profile.cursor_blink;
+                        cx.notify();
+                    });
+                }
+            }
+        }
+        self.sync_chrome_theme();
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn cycle_theme(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.theme_choices.is_empty() {
+            return;
+        }
+        let current = self
+            .config
+            .theme
+            .clone()
+            .unwrap_or_else(|| "iterm2-dark".into());
+        let idx = self
+            .theme_choices
+            .iter()
+            .position(|(_, spec)| spec == &current)
+            .unwrap_or(0) as isize;
+        let len = self.theme_choices.len() as isize;
+        let next = ((idx + delta).rem_euclid(len)) as usize;
+        self.config.theme = Some(self.theme_choices[next].1.clone());
+        self.apply_config_change(window, cx);
+    }
+
+    fn cycle_font(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.font_choices.is_empty() {
+            return;
+        }
+        let current = self
+            .config
+            .font_family
+            .clone()
+            .unwrap_or_else(|| self.font_choices[0].clone());
+        let idx = self
+            .font_choices
+            .iter()
+            .position(|f| f == &current)
+            .unwrap_or(0) as isize;
+        let len = self.font_choices.len() as isize;
+        let next = ((idx + delta).rem_euclid(len)) as usize;
+        self.config.font_family = Some(self.font_choices[next].clone());
+        self.apply_config_change(window, cx);
+    }
+
+    fn step_font_size(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.font_size = (self.config.font_size + delta).clamp(6.0, 48.0);
+        self.apply_config_change(window, cx);
+    }
+
+    fn step_line_height(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let value = (self.config.line_height + delta).clamp(0.8, 2.2);
+        self.config.line_height = (value * 100.0).round() / 100.0;
+        self.apply_config_change(window, cx);
+    }
+
+    fn step_padding(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.padding = (self.config.padding + delta).clamp(0.0, 40.0);
+        self.apply_config_change(window, cx);
+    }
+
+    fn step_scrollback(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let value = (self.config.scrollback as isize + delta).clamp(100, 200_000);
+        self.config.scrollback = value as usize;
+        self.apply_config_change(window, cx);
+    }
+
+    fn cycle_default_profile(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profiles.is_empty() {
+            return;
+        }
+        let current = self.config.profile.clone();
+        let idx = self
+            .profiles
+            .iter()
+            .position(|p| p.name == current)
+            .unwrap_or(0) as isize;
+        let len = self.profiles.len() as isize;
+        let next = ((idx + delta).rem_euclid(len)) as usize;
+        self.config.profile = self.profiles[next].name.clone();
+        self.apply_config_change(window, cx);
+    }
+
+    fn cycle_hotkey(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hotkey_choices.is_empty() {
+            return;
+        }
+        let current = self.config.hotkey.clone();
+        let idx = self
+            .hotkey_choices
+            .iter()
+            .position(|c| *c == current)
+            .unwrap_or(0) as isize;
+        let len = self.hotkey_choices.len() as isize;
+        let next = ((idx + delta).rem_euclid(len)) as usize;
+        self.config.hotkey = self.hotkey_choices[next].clone();
+        self.apply_config_change(window, cx);
+    }
+
+    fn toggle_cursor_blink(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.cursor_blink = !self.config.cursor_blink;
+        self.apply_config_change(window, cx);
+    }
+
+    fn toggle_copy_on_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.copy_on_select = !self.config.copy_on_select;
+        self.apply_config_change(window, cx);
+    }
+
+    fn toggle_option_as_meta(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.option_as_meta = !self.config.option_as_meta;
+        self.apply_config_change(window, cx);
+    }
+
+    fn act_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.context_menu = None;
+            self.search = None;
+            self.clear_marked(window);
+            self.marked_range = None;
+            self.marked_string.clear();
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -1956,6 +2178,14 @@ impl AppView {
     // ------------------------------------------------------------------
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            if event.keystroke.key == "escape" {
+                self.settings_open = false;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.context_menu.is_some() {
             self.context_menu = None;
             if event.keystroke.key == "escape" {
@@ -2010,8 +2240,8 @@ impl AppView {
         if m.platform && !m.control && !m.alt {
             match (key, m.shift) {
                 ("t", false) | ("w", _) | ("c", false) | ("v", false) | ("k", false)
-                | ("f", false) | ("d", _) | ("=", _) | ("+", _) | ("-", false) | ("0", false)
-                | ("[", _) | ("]", _) => {
+                | ("f", false) | ("d", _) | (",", false) | ("=", _) | ("+", _)
+                | ("-", false) | ("0", false) | ("[", _) | ("]", _) => {
                     cx.stop_propagation();
                     return;
                 }
@@ -2601,6 +2831,258 @@ impl AppView {
         )
     }
 
+    fn render_settings(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.settings_open {
+            return None;
+        }
+        let theme = self.theme.clone();
+        let text_color = rgb(theme.tab_text.to_hex());
+        let dim_color = rgb(theme.tab_inactive_text.to_hex());
+        let panel_bg = rgb(theme.tab_bar_background.to_hex());
+        let btn_bg = rgb(theme.tab_active_background.to_hex());
+        let hover_bg = rgb(theme.background.lerp(theme.foreground, 0.28).to_hex());
+        let accent = rgb(theme.mark_prompt.to_hex());
+        let border = rgb(theme.tab_active_background.to_hex());
+        let on_text = rgb(theme.background.to_hex());
+
+        let row = |label: &str, controls: AnyElement| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .min_h(px(34.0))
+                .child(div().text_sm().text_color(text_color).child(label.to_string()))
+                .child(controls)
+        };
+        let value_text = |value: String| {
+            div()
+                .min_w(px(150.0))
+                .text_sm()
+                .text_color(accent)
+                .child(value)
+        };
+        let stepper = |value: String, dec: AnyElement, inc: AnyElement| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(dec)
+                .child(value_text(value))
+                .child(inc)
+                .into_any_element()
+        };
+
+        // Current values for display.
+        let current_theme = self
+            .config
+            .theme
+            .clone()
+            .unwrap_or_else(|| "iterm2-dark".to_string());
+        let theme_display = self
+            .theme_choices
+            .iter()
+            .find(|(_, spec)| spec == &current_theme)
+            .map(|(display, _)| display.clone())
+            .unwrap_or(current_theme);
+        let theme_prev = settings_button(("set-dec", 0), "◀", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.cycle_theme(-1, window, cx);
+        }));
+        let theme_next = settings_button(("set-inc", 0), "▶", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.cycle_theme(1, window, cx);
+        }));
+
+        let font_display = self.config.font_family.clone().unwrap_or_else(|| "Menlo".into());
+        let font_prev = settings_button(("set-dec", 1), "◀", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.cycle_font(-1, window, cx);
+        }));
+        let font_next = settings_button(("set-inc", 1), "▶", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.cycle_font(1, window, cx);
+        }));
+
+        let size_dec = settings_button(("set-dec", 2), "−", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.step_font_size(-1.0, window, cx);
+        }));
+        let size_inc = settings_button(("set-inc", 2), "+", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.step_font_size(1.0, window, cx);
+        }));
+
+        let lh_dec = settings_button(("set-dec", 3), "−", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.step_line_height(-0.05, window, cx);
+        }));
+        let lh_inc = settings_button(("set-inc", 3), "+", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.step_line_height(0.05, window, cx);
+        }));
+
+        let pad_dec = settings_button(("set-dec", 4), "−", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.step_padding(-1.0, window, cx);
+        }));
+        let pad_inc = settings_button(("set-inc", 4), "+", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.step_padding(1.0, window, cx);
+        }));
+
+        let sb_dec = settings_button(("set-dec", 5), "−", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.step_scrollback(-1000, window, cx);
+        }));
+        let sb_inc = settings_button(("set-inc", 5), "+", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.step_scrollback(1000, window, cx);
+        }));
+
+        let profile_display = self.config.profile.clone();
+        let prof_prev = settings_button(("set-dec", 6), "◀", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.cycle_default_profile(-1, window, cx);
+        }));
+        let prof_next = settings_button(("set-inc", 6), "▶", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.cycle_default_profile(1, window, cx);
+        }));
+
+        let hotkey_display = self.config.hotkey.clone().unwrap_or_else(|| "Off".into());
+        let hk_prev = settings_button(("set-dec", 7), "◀", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.cycle_hotkey(-1, window, cx);
+        }));
+        let hk_next = settings_button(("set-inc", 7), "▶", btn_bg, hover_bg, text_color, cx.listener(|this, _e: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            this.cycle_hotkey(1, window, cx);
+        }));
+
+        let blink_on = self.config.cursor_blink;
+        let copy_on = self.config.copy_on_select;
+        let meta_on = self.config.option_as_meta;
+        let blink_btn = settings_button(
+            ("set-toggle", 0),
+            if blink_on { "On" } else { "Off" },
+            if blink_on { accent } else { btn_bg },
+            hover_bg,
+            if blink_on { on_text } else { text_color },
+            cx.listener(|this, _e: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.toggle_cursor_blink(window, cx);
+            }),
+        );
+        let copy_btn = settings_button(
+            ("set-toggle", 1),
+            if copy_on { "On" } else { "Off" },
+            if copy_on { accent } else { btn_bg },
+            hover_bg,
+            if copy_on { on_text } else { text_color },
+            cx.listener(|this, _e: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.toggle_copy_on_select(window, cx);
+            }),
+        );
+        let meta_btn = settings_button(
+            ("set-toggle", 2),
+            if meta_on { "On" } else { "Off" },
+            if meta_on { accent } else { btn_bg },
+            hover_bg,
+            if meta_on { on_text } else { text_color },
+            cx.listener(|this, _e: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.toggle_option_as_meta(window, cx);
+            }),
+        );
+
+        let panel = div()
+            .id("settings-panel")
+            .occlude()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(px(560.0))
+            .px_5()
+            .py_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(border)
+            .bg(panel_bg)
+            .shadow_xl()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .mb_2()
+                    .child(div().text_lg().text_color(text_color).child("Settings"))
+                    .child(settings_button(
+                        ("settings-done", 0),
+                        "Done",
+                        accent,
+                        hover_bg,
+                        on_text,
+                        cx.listener(|this, _e: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.settings_open = false;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(row("Theme", stepper(theme_display, theme_prev.into_any_element(), theme_next.into_any_element())))
+            .child(row("Font", stepper(font_display, font_prev.into_any_element(), font_next.into_any_element())))
+            .child(row("Font size", stepper(format!("{:.0} px", self.config.font_size), size_dec.into_any_element(), size_inc.into_any_element())))
+            .child(row("Line height", stepper(format!("{:.2}", self.config.line_height), lh_dec.into_any_element(), lh_inc.into_any_element())))
+            .child(row("Padding", stepper(format!("{:.0} px", self.config.padding), pad_dec.into_any_element(), pad_inc.into_any_element())))
+            .child(row("Scrollback", stepper(format!("{} lines", self.config.scrollback), sb_dec.into_any_element(), sb_inc.into_any_element())))
+            .child(row("Default profile", stepper(profile_display, prof_prev.into_any_element(), prof_next.into_any_element())))
+            .child(row("Hotkey", stepper(hotkey_display, hk_prev.into_any_element(), hk_next.into_any_element())))
+            .child(row("Cursor blink", blink_btn.into_any_element()))
+            .child(row("Copy on select", copy_btn.into_any_element()))
+            .child(row("Option as Meta", meta_btn.into_any_element()))
+            .child(
+                div()
+                    .mt_2()
+                    .text_xs()
+                    .text_color(dim_color)
+                    .child("Changes apply immediately and are saved to ~/.config/gpterm/config.toml. Scrollback applies to new panes."),
+            );
+
+        let backdrop = div()
+            .id("settings-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000080))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.settings_open = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }),
+            );
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(backdrop)
+                .child(panel)
+                .into_any_element(),
+        )
+    }
+
     fn render_context_menu(&mut self, window_bounds: Bounds<Pixels>, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.context_menu?;
         let max_x = f32::from(window_bounds.size.width) - 214.0;
@@ -3144,6 +3626,128 @@ impl AppView {
     }
 }
 
+fn settings_button(
+    id: (&'static str, usize),
+    label: &str,
+    bg: gpui::Rgba,
+    hover_bg: gpui::Rgba,
+    text_color: gpui::Rgba,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .bg(bg)
+        .text_sm()
+        .text_color(text_color)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover_bg))
+        .on_click(handler)
+        .child(label.to_string())
+}
+
+fn build_font_choices(available: &[String], current: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let preferred = [
+        "Menlo",
+        "SF Mono",
+        "Monaco",
+        "FiraCode Nerd Font Mono",
+        "FiraCode Nerd Font",
+        "JetBrainsMono Nerd Font Mono",
+        "JetBrainsMono Nerd Font",
+        "MesloLGS NF",
+        "Hack Nerd Font Mono",
+        "Hack Nerd Font",
+        "Cascadia Code",
+        "Source Code Pro",
+    ];
+    for name in preferred {
+        if available.iter().any(|f| f == name) && !out.iter().any(|f| f == name) {
+            out.push(name.to_string());
+        }
+    }
+    let mut nerd: Vec<String> = available
+        .iter()
+        .filter(|f| f.to_lowercase().contains("nerd font"))
+        .cloned()
+        .collect();
+    nerd.sort();
+    for name in nerd {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    if let Some(current) = current {
+        if !out.iter().any(|f| f == current) {
+            out.insert(0, current.to_string());
+        }
+    }
+    if out.is_empty() {
+        out.push("Menlo".into());
+    }
+    out
+}
+
+fn build_theme_choices(current: Option<&str>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![(
+        "iterm2-dark".to_string(),
+        "iterm2-dark".to_string(),
+    )];
+    let mut dirs = vec![Config::config_dir()];
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(
+            PathBuf::from(home).join("Library/Application Support/iTerm2/ColorPresets"),
+        );
+    }
+    for dir in dirs {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            let mut files: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("itermcolors"))
+                })
+                .collect();
+            files.sort();
+            for file in files {
+                let display = file
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "theme".into());
+                let spec = file.to_string_lossy().into_owned();
+                if !out.iter().any(|(_, s)| s == &spec) {
+                    out.push((display, spec));
+                }
+            }
+        }
+    }
+    if let Some(current) = current {
+        if !out.iter().any(|(_, spec)| spec == current) {
+            out.push((current.to_string(), current.to_string()));
+        }
+    }
+    out
+}
+
+fn build_hotkey_choices(current: Option<&str>) -> Vec<Option<String>> {
+    let mut out: Vec<Option<String>> = vec![
+        None,
+        Some("alt+space".into()),
+        Some("cmd+alt+g".into()),
+        Some("ctrl+space".into()),
+        Some("cmd+shift+space".into()),
+    ];
+    if let Some(current) = current {
+        if !out.iter().any(|choice| choice.as_deref() == Some(current)) {
+            out.push(Some(current.to_string()));
+        }
+    }
+    out
+}
+
 /// Build the fallback font list: installed Nerd Fonts (Mono variants first,
 /// so icons stay single-cell), then user-configured families, then symbol,
 /// emoji and CJK system fonts.
@@ -3211,6 +3815,7 @@ impl Render for AppView {
         let search_bar = self.render_search_bar(cx);
         let window_bounds = window.bounds();
         let context_menu = self.render_context_menu(window_bounds, cx);
+        let settings = self.render_settings(cx);
 
         div()
             .id("gpterm-root")
@@ -3241,6 +3846,7 @@ impl Render for AppView {
             .on_action(cx.listener(Self::act_split_down))
             .on_action(cx.listener(Self::act_prev_pane))
             .on_action(cx.listener(Self::act_next_pane))
+            .on_action(cx.listener(Self::act_open_settings))
             .child(tab_bar)
             .child(
                 div()
@@ -3254,6 +3860,7 @@ impl Render for AppView {
                     .children(search_bar),
             )
             .children(context_menu)
+            .children(settings)
     }
 }
 
@@ -4634,6 +5241,87 @@ mod tests {
             }
         }
         assert!(closed, "killing the tmux window did not close the native tab");
+    }
+
+    #[gpui::test]
+    async fn settings_overlay_changes_config_and_applies(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::app::bind_keys(cx));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let handle: gpui::AnyWindowHandle = window.into();
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        let view = window.root(&mut vcx).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        vcx.run_until_parked();
+
+        // Open the settings overlay via the Cmd+, shortcut.
+        vcx.simulate_keystrokes("cmd-,");
+        vcx.simulate_mouse_move(point(px(1.0), px(1.0)), None, Modifiers::default());
+        assert!(view.read_with(&vcx, |view, _| view.settings_open));
+
+        // Font size stepper updates the config and the active pane profile.
+        vcx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.step_font_size(2.0, window, cx));
+        })
+        .unwrap();
+        vcx.run_until_parked();
+        let (size, pane_size) = view.read_with(&vcx, |view, _| {
+            (view.config.font_size, view.tabs[0].active_profile().font_size)
+        });
+        assert_eq!(size, 15.0);
+        assert_eq!(pane_size, 15.0);
+
+        // Toggles propagate to the config and the pane profile/session.
+        vcx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.toggle_copy_on_select(window, cx);
+                view.toggle_cursor_blink(window, cx);
+            });
+        })
+        .unwrap();
+        assert!(!view.read_with(&vcx, |view, _| view.config.copy_on_select));
+        assert!(!view.read_with(&vcx, |view, _| view.tabs[0].active_profile().copy_on_select));
+        let blink = view.read_with(&vcx, |view, cx| {
+            view.tabs[0].active_session().read(cx).cursor_blink
+        });
+        assert!(!blink);
+
+        // Hotkey cycles through the preset list.
+        vcx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.cycle_hotkey(1, window, cx));
+        })
+        .unwrap();
+        assert_eq!(
+            view.read_with(&vcx, |view, _| view.config.hotkey.clone()),
+            Some("alt+space".to_string())
+        );
+
+        // Font cycles to another installed choice.
+        vcx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| view.cycle_font(1, window, cx));
+        })
+        .unwrap();
+        assert!(view.read_with(&vcx, |view, _| view.config.font_family.is_some()));
+
+        // Escape closes the overlay.
+        vcx.simulate_keystrokes("escape");
+        assert!(!view.read_with(&vcx, |view, _| view.settings_open));
+
+        // Cmd+, reopens it.
+        vcx.simulate_keystrokes("cmd-,");
+        assert!(view.read_with(&vcx, |view, _| view.settings_open));
+        vcx.simulate_keystrokes("escape");
+        assert!(!view.read_with(&vcx, |view, _| view.settings_open));
     }
 
     #[gpui::test]
