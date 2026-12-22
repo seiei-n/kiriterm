@@ -5,7 +5,6 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "KiriTerm — an iTerm2-compatible macOS terminal emulator built with GPUI"
 repository = "https://github.com/seiei-n/kiriterm"
-homepage = "https://github.com/seiei-n/kiriterm"
 readme = "README.md"
 keywords = ["terminal", "emulator", "gpui", "iterm2", "macos"]
 categories = ["command-line-utilities", "gui"]
