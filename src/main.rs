@@ -8,6 +8,7 @@ mod shell_integration;
 mod term;
 mod theme;
 mod tmux;
+mod updater;
 
 use std::path::PathBuf;
 
@@ -38,6 +39,7 @@ actions!(
         NextTab,
         Find,
         OpenSettings,
+        CheckForUpdates,
         Quit,
     ]
 );
@@ -90,6 +92,8 @@ OPTIONS:
     --font-size <PX>            Font size in pixels (default: 13)
     -d, --working-directory <DIR>  Start directory
     -e, --command <CMD> [ARGS...]  Run a command instead of the login shell
+    --check-update              Check GitHub Releases for a newer version
+    --update                    Download and install the latest KiriTerm.app
     -h, --help                  Show this help
     -V, --version               Show version
 
@@ -176,6 +180,54 @@ fn main() {
                 list_profiles();
                 return;
             }
+            "--check-update" => {
+                match updater::check_for_updates() {
+                    Ok(updater::UpdateCheck::UpToDate { current }) => {
+                        println!("KiriTerm {current} is up to date.");
+                    }
+                    Ok(updater::UpdateCheck::Available(rel)) => {
+                        println!(
+                            "Update available: KiriTerm {} (current: {})\nRelease: {}\nRun `kiriterm --update` to install.",
+                            rel.version,
+                            updater::CURRENT_VERSION,
+                            rel.html_url
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("kiriterm: {err:#}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            "--update" => {
+                match updater::check_for_updates() {
+                    Ok(updater::UpdateCheck::UpToDate { current }) => {
+                        println!("KiriTerm {current} is already up to date.");
+                    }
+                    Ok(updater::UpdateCheck::Available(rel)) => {
+                        println!("Downloading KiriTerm {}…", rel.version);
+                        match updater::install_update(&rel) {
+                            Ok(path) => {
+                                println!(
+                                    "Updated {} to KiriTerm {}. Restart KiriTerm to use the new version.",
+                                    path.display(),
+                                    rel.version
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!("kiriterm: {err:#}");
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("kiriterm: {err:#}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
             "--hotkey" => {
                 cli.hotkey = args.next();
             }
@@ -235,6 +287,7 @@ fn main() {
         cx.set_menus([
             Menu::new("KiriTerm").items([
                 MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action("Check for Updates…", CheckForUpdates),
                 MenuItem::separator(),
                 MenuItem::action("Quit KiriTerm", Quit),
             ]),

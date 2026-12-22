@@ -48,6 +48,7 @@ Built on Zed's [GPUI](https://www.gpui.rs/) framework with batched PTY I/O, on-d
 - **Global hotkey window** (`alt+space`, etc.) to summon or hide KiriTerm from anywhere
 - **Scrollback regex search (`Cmd+F`)** with IME support, match counter, and auto-scroll
 - **Native macOS notifications** (`OSC 9` / `OSC 777`) and **Dock bounce + background tab indicator** (`RequestAttention`)
+- **Built-in self-updater** — checks GitHub Releases automatically on launch (or via **KiriTerm → Check for Updates…**, Settings, or `kiriterm --update`), verifies code signature, swaps `KiriTerm.app` safely, and restarts
 
 <details>
 <summary><strong>Full iTerm2 &amp; Terminal Protocol Support Matrix</strong></summary>
@@ -136,6 +137,7 @@ profile = "default"              # Default profile (KiriTerm or iTerm2)
 hotkey = "alt+space"             # Global hotkey toggle (optional)
 background_opacity = 0.90        # 0.2..=1.0
 background_blur = true           # Frosted glass blur
+auto_check_updates = true        # Check GitHub Releases on launch
 
 [profiles.dev]
 font_family = "FiraCode Nerd Font Mono"
@@ -160,6 +162,8 @@ default_directory = "~/src"
 --font-size <PX>              Font size in pixels
 -d, --working-directory <DIR> Start directory
 -e, --command <CMD> [ARGS...] Run a command instead of the login shell
+--check-update                Check GitHub Releases for a newer version
+--update                      Download and install the latest KiriTerm.app
 -h, --help / -V, --version
 ```
 
@@ -203,7 +207,7 @@ default_directory = "~/src"
 ## Development & Architecture
 
 ```sh
-cargo test   # 56 unit, GPUI E2E, and live tmux integration tests
+cargo test   # 60 unit, GPUI E2E, and live tmux integration tests
 ```
 
 <details>
@@ -228,6 +232,7 @@ src/
   iterm_profiles.rs    iTerm2 plist / DynamicProfiles importer & CoreText lookup
   hotkey.rs            Global hotkey string parser
   tmux.rs              tmux control-mode protocol & layout parser
+  updater.rs           GitHub Releases self-updater (check, verify, atomic swap, relaunch)
   shell_integration.rs Bundled shell integration installer & zsh bootstrap
   term/
     mod.rs             PTY session (batched reads, rio-vt, on-demand blink)

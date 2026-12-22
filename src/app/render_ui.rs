@@ -155,6 +155,29 @@ impl AppView {
                 .child("+"),
         );
 
+        if let crate::updater::UpdateStatus::Available(rel) = &self.update_status {
+            let label = format!("Update v{}", rel.version);
+            bar = bar.child(div().flex_1()).child(
+                div()
+                    .id("update-pill")
+                    .mr_2()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(rgb(theme.mark_prompt.to_hex()))
+                    .text_xs()
+                    .text_color(rgb(theme.background.to_hex()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                        this.settings_open = true;
+                        this.context_menu = None;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+
         bar.into_any_element()
     }
 

@@ -6,7 +6,8 @@ use global_hotkey::GlobalHotKeyManager;
 use gpui::prelude::*;
 use gpui::*;
 
-use crate::OpenSettings;
+use crate::{CheckForUpdates, OpenSettings};
+use crate::updater::{self, UpdateCheck, UpdateStatus};
 use super::profile::build_profiles;
 use super::{AppView, CliOptions};
 
@@ -247,6 +248,106 @@ impl AppView {
     pub(super) fn toggle_option_as_meta(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.config.option_as_meta = !self.config.option_as_meta;
         self.apply_config_change(window, cx);
+    }
+
+    pub(super) fn toggle_auto_check_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.auto_check_updates = !self.config.auto_check_updates;
+        self.apply_config_change(window, cx);
+    }
+
+    pub(super) fn act_check_for_updates(
+        &mut self,
+        _: &CheckForUpdates,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_open = true;
+        self.context_menu = None;
+        self.search = None;
+        self.clear_marked(window);
+        self.start_update_check(true, cx);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Run a non-blocking update check on a background thread. When `interactive`
+    /// is false (startup check), errors and "up to date" stay quiet.
+    pub(super) fn start_update_check(&mut self, interactive: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Checking | UpdateStatus::Installing(_) | UpdateStatus::Restarting(_)
+        ) {
+            return;
+        }
+        if interactive {
+            self.update_status = UpdateStatus::Checking;
+            cx.notify();
+        }
+        let (tx, rx) = flume::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::check_for_updates());
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.recv_async().await {
+                let _ = this.update(cx, |app, cx| {
+                    match result {
+                        Ok(UpdateCheck::Available(rel)) => {
+                            app.update_status = UpdateStatus::Available(rel);
+                        }
+                        Ok(UpdateCheck::UpToDate { .. }) => {
+                            if interactive {
+                                app.update_status = UpdateStatus::UpToDate;
+                            }
+                        }
+                        Err(err) => {
+                            if interactive {
+                                app.update_status = UpdateStatus::Error(format!("{err:#}"));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Download and install the available update in the background, then
+    /// relaunch KiriTerm.app.
+    pub(super) fn install_available_update(&mut self, cx: &mut Context<Self>) {
+        let release = match &self.update_status {
+            UpdateStatus::Available(rel) => rel.clone(),
+            _ => return,
+        };
+        if release.download_url.is_none() || updater::current_app_bundle().is_none() {
+            cx.open_url(&release.html_url);
+            return;
+        }
+        let version = release.version.clone();
+        self.update_status = UpdateStatus::Installing(version.clone());
+        cx.notify();
+        let (tx, rx) = flume::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(updater::install_update(&release));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = rx.recv_async().await {
+                let _ = this.update(cx, |app, cx| match result {
+                    Ok(app_path) => {
+                        app.update_status = UpdateStatus::Restarting(version);
+                        cx.notify();
+                        if updater::schedule_relaunch(&app_path).is_ok() {
+                            cx.quit();
+                        }
+                    }
+                    Err(err) => {
+                        app.update_status = UpdateStatus::Error(format!("{err:#}"));
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub(super) fn act_open_settings(
@@ -583,6 +684,94 @@ impl AppView {
                 this.toggle_option_as_meta(window, cx);
             }),
         );
+        let auto_update_on = self.config.auto_check_updates;
+        let auto_update_btn = settings_button(
+            ("set-toggle", 4),
+            if auto_update_on { "On" } else { "Off" },
+            if auto_update_on { accent } else { btn_bg },
+            hover_bg,
+            if auto_update_on { on_text } else { text_color },
+            cx.listener(|this, _e: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.toggle_auto_check_updates(window, cx);
+            }),
+        );
+        let update_controls = {
+            let (status_label, action_btn) = match &self.update_status {
+                UpdateStatus::Idle => (
+                    format!("v{}", updater::CURRENT_VERSION),
+                    Some(settings_button(
+                        ("set-update", 0),
+                        "Check",
+                        btn_bg,
+                        hover_bg,
+                        text_color,
+                        cx.listener(|this, _e: &ClickEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.start_update_check(true, cx);
+                        }),
+                    )),
+                ),
+                UpdateStatus::Checking => ("Checking…".to_string(), None),
+                UpdateStatus::UpToDate => (
+                    format!("v{} (Up to date)", updater::CURRENT_VERSION),
+                    Some(settings_button(
+                        ("set-update", 1),
+                        "Check",
+                        btn_bg,
+                        hover_bg,
+                        text_color,
+                        cx.listener(|this, _e: &ClickEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.start_update_check(true, cx);
+                        }),
+                    )),
+                ),
+                UpdateStatus::Available(rel) => (
+                    format!("v{} available", rel.version),
+                    Some(settings_button(
+                        ("set-update", 2),
+                        "Update & Restart",
+                        accent,
+                        hover_bg,
+                        on_text,
+                        cx.listener(|this, _e: &ClickEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.install_available_update(cx);
+                        }),
+                    )),
+                ),
+                UpdateStatus::Installing(ver) => (format!("Updating to v{ver}…"), None),
+                UpdateStatus::Restarting(ver) => (format!("Restarting v{ver}…"), None),
+                UpdateStatus::Error(msg) => {
+                    let short: String = msg.chars().take(36).collect();
+                    (
+                        short,
+                        Some(settings_button(
+                            ("set-update", 3),
+                            "Retry",
+                            btn_bg,
+                            hover_bg,
+                            text_color,
+                            cx.listener(|this, _e: &ClickEvent, _window, cx| {
+                                cx.stop_propagation();
+                                this.start_update_check(true, cx);
+                            }),
+                        )),
+                    )
+                }
+            };
+            let mut box_el = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().text_sm().text_color(accent).child(status_label));
+            if let Some(btn) = action_btn {
+                box_el = box_el.child(btn);
+            }
+            box_el.into_any_element()
+        };
 
         let panel = div()
             .id("settings-panel")
@@ -697,6 +886,8 @@ impl AppView {
             .child(row("Cursor blink", blink_btn.into_any_element()))
             .child(row("Copy on select", copy_btn.into_any_element()))
             .child(row("Option as Meta", meta_btn.into_any_element()))
+            .child(row("Auto-check updates", auto_update_btn.into_any_element()))
+            .child(row("Updates", update_controls))
             .child(
                 div()
                     .mt_2()

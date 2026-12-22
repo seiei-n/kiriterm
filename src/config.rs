@@ -90,6 +90,8 @@ pub struct Config {
     pub background_opacity: f32,
     /// Blur the content behind the window (frosted glass).
     pub background_blur: bool,
+    /// Automatically check GitHub Releases for updates on startup.
+    pub auto_check_updates: bool,
 }
 
 impl Default for Config {
@@ -114,6 +116,7 @@ impl Default for Config {
             hotkey: None,
             background_opacity: 1.0,
             background_blur: false,
+            auto_check_updates: true,
         }
     }
 }

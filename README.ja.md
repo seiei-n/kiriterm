@@ -48,6 +48,7 @@ Zed の [GPUI](https://www.gpui.rs/) フレームワークをベースに、PTY 
 - **グローバルホットキーウィンドウ**（`alt+space` 等）でどこからでも表示／非表示をトグル
 - **スクロールバック正規表現検索 (`Cmd+F`)**（IME 対応・件数表示・自動スクロール）
 - **macOS ネイティブ通知**（`OSC 9` / `OSC 777`）と **Dock バウンス＋裏タブ通知ドット**（`RequestAttention`）
+- **セルフアップデート機能** — 起動時に GitHub Releases を自動チェック（またはメニュー **KiriTerm → Check for Updates…**・設定画面・`kiriterm --update` から実行）、署名検証・安全な差し替え・自動再起動まで完結
 
 <details>
 <summary><strong>対応プロトコル・iTerm2 互換機能一覧</strong></summary>
@@ -136,6 +137,7 @@ profile = "default"              # 既定プロファイル（KiriTerm / iTerm2 
 hotkey = "alt+space"             # グローバルホットキー（任意）
 background_opacity = 0.90        # 0.2〜1.0
 background_blur = true           # すりガラスブラー
+auto_check_updates = true        # 起動時に GitHub Releases の更新をチェック
 
 [profiles.dev]
 font_family = "FiraCode Nerd Font Mono"
@@ -160,6 +162,8 @@ default_directory = "~/src"
 --font-size <PX>              フォントサイズ（px）
 -d, --working-directory <DIR> 開始ディレクトリ
 -e, --command <CMD> [ARGS...] シェルの代わりにコマンドを実行
+--check-update                GitHub Releases の最新版を確認
+--update                      最新の KiriTerm.app をダウンロードして更新
 -h, --help / -V, --version
 ```
 
@@ -203,7 +207,7 @@ default_directory = "~/src"
 ## 開発・構成
 
 ```sh
-cargo test   # ユニット・GPUI E2E・実 tmux 統合テスト（56 件）
+cargo test   # ユニット・GPUI E2E・実 tmux 統合テスト（60 件）
 ```
 
 <details>
@@ -228,6 +232,7 @@ src/
   iterm_profiles.rs    iTerm2 plist / DynamicProfiles インポート＆CoreText 解決
   hotkey.rs            グローバルホットキー文字列パーサ
   tmux.rs              tmux control mode プロトコル・レイアウトパーサ
+  updater.rs           GitHub Releases セルフアップデータ（更新確認・署名検証・安全差し替え・再起動）
   shell_integration.rs 組み込みシェル統合スクリプト配置・zsh ブートストラップ
   term/
     mod.rs             PTY セッション（バッチ読取・rio-vt・オンデマンド点滅）

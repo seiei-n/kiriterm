@@ -32,6 +32,7 @@ use crate::{
     NewWindow, NextPane, NextTab, OpenSettings, Paste, PreviousPane, PreviousTab, ResetFontSize,
     SplitDown, SplitRight,
 };
+use crate::updater::UpdateStatus;
 
 use layout::{DividerDrag, FocusDir, Pane, SplitDir, Tab};
 use profile::{
@@ -201,6 +202,7 @@ pub struct AppView {
     hotkey_id: Arc<AtomicU32>,
     tmux: Option<TmuxState>,
     settings_open: bool,
+    update_status: UpdateStatus,
     font_choices: Vec<String>,
     theme_choices: Vec<(String, String)>,
     hotkey_choices: Vec<Option<String>>,
@@ -335,6 +337,7 @@ impl AppView {
             hotkey_id,
             tmux: None,
             settings_open: open_settings,
+            update_status: UpdateStatus::Idle,
             font_choices,
             theme_choices,
             hotkey_choices,
@@ -455,6 +458,9 @@ impl AppView {
         }
         window.focus(&self.focus_handle, cx);
         self.sync_active_blink(cx);
+        if !cfg!(test) && self.config.auto_check_updates {
+            self.start_update_check(false, cx);
+        }
         cx.notify();
     }
 
@@ -1631,6 +1637,7 @@ impl Render for AppView {
             .on_action(cx.listener(Self::act_prev_pane))
             .on_action(cx.listener(Self::act_next_pane))
             .on_action(cx.listener(Self::act_open_settings))
+            .on_action(cx.listener(Self::act_check_for_updates))
             .child(tab_bar)
             .child(
                 div()
