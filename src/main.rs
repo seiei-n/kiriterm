@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod hotkey;
 mod iterm2;
 mod iterm_profiles;
 mod shell_integration;
@@ -48,6 +49,8 @@ OPTIONS:
     --profile <NAME>            Profile to use for the first tab (gpterm
                                 [profiles.*] or an imported iTerm2 profile)
     --list-profiles             List available profiles (including iTerm2's)
+    --hotkey <COMBO>            Global hotkey to show/hide the window
+                                (e.g. 'alt+space', 'cmd+alt+g')
     --theme <NAME|PATH>         Theme name (iterm2-dark) or a path to an
                                 iTerm2 .itermcolors color preset
     --font-family <NAME>        Monospace font family (default: Menlo)
@@ -138,6 +141,9 @@ fn main() {
             "--list-profiles" => {
                 list_profiles();
                 return;
+            }
+            "--hotkey" => {
+                cli.hotkey = args.next();
             }
             "--theme" => {
                 cli.theme = args.next();

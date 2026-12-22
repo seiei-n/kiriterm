@@ -64,6 +64,9 @@ pub struct Config {
     /// Import profiles from the local iTerm2 installation (preferences plist
     /// and DynamicProfiles JSON).
     pub use_iterm2_profiles: bool,
+    /// Global hotkey that shows/hides the window, e.g. "alt+space" or
+    /// "cmd+alt+g". Disabled when unset.
+    pub hotkey: Option<String>,
 }
 
 impl Default for Config {
@@ -85,6 +88,7 @@ impl Default for Config {
             profile: "default".into(),
             profiles: HashMap::new(),
             use_iterm2_profiles: true,
+            hotkey: None,
         }
     }
 }

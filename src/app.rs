@@ -10,6 +10,7 @@ use gpui::prelude::*;
 use gpui::*;
 
 use crate::config::{Config, ProfileConfig};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use crate::shell_integration::{self, Installed};
 use crate::term::input::InputOptions;
 use crate::term::{self, CellMetrics, SearchMatch, SpawnOptions, TerminalSession, render};
@@ -274,6 +275,7 @@ pub struct CliOptions {
     pub command: Option<Vec<String>>,
     pub cwd: Option<PathBuf>,
     pub profile: Option<String>,
+    pub hotkey: Option<String>,
 }
 
 /// Resolved profile: everything needed to spawn and render a pane.
@@ -509,6 +511,9 @@ pub struct AppView {
     divider_drag: Option<DividerDrag>,
     last_title: String,
     exited_check: bool,
+    window_handle: Option<gpui::AnyWindowHandle>,
+    _hotkey_manager: Option<GlobalHotKeyManager>,
+    hotkey_id: Option<u32>,
 }
 
 impl AppView {
@@ -556,6 +561,31 @@ impl AppView {
             .clone()
             .or_else(|| default_profile_obj.default_directory.clone());
 
+        // Register the optional global hotkey (hotkey window toggle).
+        let mut hotkey_manager = None;
+        let mut hotkey_id = None;
+        if !cfg!(test) {
+            if let Some(spec) = cli.hotkey.clone().or_else(|| config.hotkey.clone()) {
+                match crate::hotkey::parse_hotkey(&spec) {
+                    Some(hotkey) => match GlobalHotKeyManager::new() {
+                        Ok(manager) => match manager.register(hotkey) {
+                            Ok(()) => {
+                                hotkey_id = Some(hotkey.id());
+                                hotkey_manager = Some(manager);
+                            }
+                            Err(err) => {
+                                eprintln!("gpterm: failed to register hotkey '{spec}': {err}");
+                            }
+                        },
+                        Err(err) => {
+                            eprintln!("gpterm: failed to initialize global hotkeys: {err}");
+                        }
+                    },
+                    None => eprintln!("gpterm: invalid hotkey '{spec}'"),
+                }
+            }
+        }
+
         Self {
             config,
             profiles,
@@ -581,6 +611,9 @@ impl AppView {
             divider_drag: None,
             last_title: String::new(),
             exited_check: false,
+            window_handle: None,
+            _hotkey_manager: hotkey_manager,
+            hotkey_id,
         }
     }
 
@@ -641,8 +674,53 @@ impl AppView {
         });
         self._subscriptions.push(sub_in);
         self._subscriptions.push(sub_out);
+        self.window_handle = Some(window.window_handle());
+        if let Some(hotkey_id) = self.hotkey_id {
+            // Forward global hotkey presses to the foreground executor; the
+            // dedicated thread keeps listening even while the app is hidden.
+            let (tx, rx) = flume::unbounded::<()>();
+            std::thread::spawn(move || {
+                let receiver = GlobalHotKeyEvent::receiver();
+                while let Ok(event) = receiver.recv() {
+                    if event.id() == hotkey_id
+                        && event.state() == HotKeyState::Pressed
+                        && tx.send(()).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                while rx.recv_async().await.is_ok() {
+                    if this
+                        .update(cx, |app, cx| app.toggle_hotkey_window(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    /// Show/focus the window when inactive; hide the app when active.
+    fn toggle_hotkey_window(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = self.window_handle else {
+            return;
+        };
+        let focus = self.focus_handle.clone();
+        let _ = handle.update(cx, |_root, window, cx| {
+            if window.is_window_active() {
+                cx.hide();
+            } else {
+                cx.activate(true);
+                window.activate_window();
+                window.focus(&focus, cx);
+            }
+        });
     }
 
     fn notify_focus(&mut self, focused: bool, cx: &mut Context<Self>) {
