@@ -1,6 +1,7 @@
 //! Root GPUI view: tab bar, active terminal, keybindings and IME plumbing.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -13,7 +14,10 @@ use crate::shell_integration::{self, Installed};
 use crate::term::input::InputOptions;
 use crate::term::{self, CellMetrics, SearchMatch, SpawnOptions, TerminalSession, render};
 use crate::theme::Theme;
-use crate::{ClearBuffer, CloseTab, Copy, DecreaseFontSize, Find, IncreaseFontSize, NewTab, NextTab, Paste, PreviousTab, ResetFontSize};
+use crate::{
+    ClearBuffer, ClosePane, CloseTab, Copy, DecreaseFontSize, Find, IncreaseFontSize, NewTab,
+    NextPane, NextTab, Paste, PreviousPane, PreviousTab, ResetFontSize, SplitDown, SplitRight,
+};
 
 /// In-terminal search state (Cmd+F).
 #[derive(Default)]
@@ -22,6 +26,151 @@ struct SearchUi {
     matches: Rc<Vec<SearchMatch>>,
     current: Option<usize>,
     invalid: bool,
+}
+
+/// Direction of a split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitDir {
+    /// Panes side by side with a vertical divider (Cmd+D).
+    Row,
+    /// Panes stacked with a horizontal divider (Cmd+Shift+D).
+    Column,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Binary split tree. Leaves reference pane ids.
+#[derive(Clone)]
+enum LayoutNode {
+    Leaf(usize),
+    Split {
+        dir: SplitDir,
+        ratio: f32,
+        first: Box<LayoutNode>,
+        second: Box<LayoutNode>,
+    },
+}
+
+impl LayoutNode {
+    /// Replace the leaf `target` with a split containing `target` and `new_id`.
+    fn split_leaf(&mut self, target: usize, new_id: usize, dir: SplitDir) -> bool {
+        match self {
+            LayoutNode::Leaf(id) if *id == target => {
+                *self = LayoutNode::Split {
+                    dir,
+                    ratio: 0.5,
+                    first: Box::new(LayoutNode::Leaf(target)),
+                    second: Box::new(LayoutNode::Leaf(new_id)),
+                };
+                true
+            }
+            LayoutNode::Leaf(_) => false,
+            LayoutNode::Split { first, second, .. } => {
+                first.split_leaf(target, new_id, dir) || second.split_leaf(target, new_id, dir)
+            }
+        }
+    }
+
+    /// Remove a leaf. Returns true if this node became empty and must be
+    /// removed from its parent.
+    fn remove_leaf(&mut self, target: usize) -> bool {
+        match self {
+            LayoutNode::Leaf(id) => *id == target,
+            LayoutNode::Split { first, second, .. } => {
+                let first_empty = first.remove_leaf(target);
+                let second_empty = second.remove_leaf(target);
+                match (first_empty, second_empty) {
+                    (false, false) => false,
+                    (true, false) => {
+                        let other = std::mem::replace(second.as_mut(), LayoutNode::Leaf(0));
+                        *self = other;
+                        false
+                    }
+                    (false, true) => {
+                        let other = std::mem::replace(first.as_mut(), LayoutNode::Leaf(0));
+                        *self = other;
+                        false
+                    }
+                    (true, true) => true,
+                }
+            }
+        }
+    }
+
+    fn leaf_ids(&self, out: &mut Vec<usize>) {
+        match self {
+            LayoutNode::Leaf(id) => out.push(*id),
+            LayoutNode::Split { first, second, .. } => {
+                first.leaf_ids(out);
+                second.leaf_ids(out);
+            }
+        }
+    }
+
+    /// Normalized rectangles (x, y, w, h in 0..1) for each pane.
+    fn collect_rects(&self, rect: (f32, f32, f32, f32), out: &mut Vec<(usize, (f32, f32, f32, f32))>) {
+        match self {
+            LayoutNode::Leaf(id) => out.push((*id, rect)),
+            LayoutNode::Split { dir, ratio, first, second } => {
+                let (x, y, w, h) = rect;
+                match dir {
+                    SplitDir::Row => {
+                        let w1 = w * ratio;
+                        first.collect_rects((x, y, w1, h), out);
+                        second.collect_rects((x + w1, y, w - w1, h), out);
+                    }
+                    SplitDir::Column => {
+                        let h1 = h * ratio;
+                        first.collect_rects((x, y, w, h1), out);
+                        second.collect_rects((x, y + h1, w, h - h1), out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Pane {
+    id: usize,
+    session: Entity<TerminalSession>,
+}
+
+struct Tab {
+    root: LayoutNode,
+    panes: Vec<Pane>,
+    active_pane: usize,
+}
+
+impl Tab {
+    fn single(id: usize, session: Entity<TerminalSession>) -> Self {
+        Self {
+            root: LayoutNode::Leaf(id),
+            panes: vec![Pane { id, session }],
+            active_pane: id,
+        }
+    }
+
+    fn session(&self, id: usize) -> Option<Entity<TerminalSession>> {
+        self.panes.iter().find(|p| p.id == id).map(|p| p.session.clone())
+    }
+
+    fn active_session(&self) -> Entity<TerminalSession> {
+        self.session(self.active_pane)
+            .or_else(|| self.panes.first().map(|p| p.session.clone()))
+            .expect("tab has at least one pane")
+    }
+
+    fn leaf_ids(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        self.root.leaf_ids(&mut out);
+        out
+    }
 }
 
 /// Command line overrides passed from `main`.
@@ -38,7 +187,6 @@ pub struct CliOptions {
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-t", NewTab, None),
-        KeyBinding::new("cmd-w", CloseTab, None),
         KeyBinding::new("cmd-c", Copy, None),
         KeyBinding::new("cmd-v", Paste, None),
         KeyBinding::new("cmd-k", ClearBuffer, None),
@@ -49,6 +197,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-[", PreviousTab, None),
         KeyBinding::new("cmd-shift-]", NextTab, None),
         KeyBinding::new("cmd-f", Find, None),
+        KeyBinding::new("cmd-w", ClosePane, None),
+        KeyBinding::new("cmd-shift-w", CloseTab, None),
+        KeyBinding::new("cmd-d", SplitRight, None),
+        KeyBinding::new("cmd-shift-d", SplitDown, None),
+        KeyBinding::new("cmd-[", PreviousPane, None),
+        KeyBinding::new("cmd-]", NextPane, None),
     ]);
 }
 
@@ -59,10 +213,11 @@ pub struct AppView {
     font_size_px: f32,
     line_height: f32,
     theme: Theme,
-    tabs: Vec<Entity<TerminalSession>>,
+    tabs: Vec<Tab>,
     active: usize,
+    next_pane_id: usize,
     focus_handle: FocusHandle,
-    bounds_store: Rc<RefCell<Bounds<Pixels>>>,
+    pane_bounds: HashMap<usize, Rc<RefCell<Bounds<Pixels>>>>,
     metrics_store: Rc<RefCell<CellMetrics>>,
     _subscriptions: Vec<Subscription>,
     shell_integration: Option<Installed>,
@@ -144,8 +299,9 @@ impl AppView {
             theme,
             tabs: Vec::new(),
             active: 0,
+            next_pane_id: 0,
             focus_handle: cx.focus_handle(),
-            bounds_store: Rc::new(RefCell::new(Bounds::default())),
+            pane_bounds: HashMap::new(),
             metrics_store: Rc::new(RefCell::new(metrics)),
             _subscriptions: Vec::new(),
             shell_integration,
@@ -162,7 +318,8 @@ impl AppView {
     pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.default_cwd.clone();
         let session = self.spawn_session(cwd, window, cx);
-        self.tabs.push(session.clone());
+        let pane_id = self.alloc_pane_id();
+        self.tabs.push(Tab::single(pane_id, session.clone()));
         self.active = 0;
         self.observe_session(&session, cx);
         let sub_in = cx.on_focus_in(&self.focus_handle, window, |this, _window, cx| {
@@ -198,42 +355,70 @@ impl AppView {
 
     fn on_session_notify(&mut self, cx: &mut Context<Self>) {
         if self.exited_check {
-            // Re-entrancy guard: removing tabs notifies observers.
+            // Re-entrancy guard: removing panes notifies observers.
             cx.notify();
             return;
         }
         self.exited_check = true;
-        let exited: Vec<usize> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(_, tab)| tab.read(cx).exited)
-            .map(|(i, _)| i)
-            .collect();
-        if !exited.is_empty() {
-            let active_id = self.tabs.get(self.active).map(|t| t.entity_id());
-            let mut new_tabs = Vec::with_capacity(self.tabs.len());
-            for (i, tab) in self.tabs.drain(..).enumerate() {
-                if !exited.contains(&i) {
-                    new_tabs.push(tab);
+        let mut changed = false;
+        let mut tab_idx = 0;
+        while tab_idx < self.tabs.len() {
+            let exited_ids: Vec<usize> = self.tabs[tab_idx]
+                .panes
+                .iter()
+                .filter(|pane| pane.session.read(cx).exited)
+                .map(|pane| pane.id)
+                .collect();
+            if exited_ids.is_empty() {
+                tab_idx += 1;
+                continue;
+            }
+            changed = true;
+            let empty = {
+                let tab = &mut self.tabs[tab_idx];
+                for id in &exited_ids {
+                    tab.root.remove_leaf(*id);
                 }
+                tab.panes.retain(|pane| !exited_ids.contains(&pane.id));
+                if !tab.panes.is_empty() && !tab.panes.iter().any(|p| p.id == tab.active_pane) {
+                    tab.active_pane = tab.panes[0].id;
+                }
+                tab.panes.is_empty()
+            };
+            for id in &exited_ids {
+                self.pane_bounds.remove(id);
             }
-            self.tabs = new_tabs;
-            if self.tabs.is_empty() {
-                self.exited_check = false;
-                cx.quit();
-                return;
+            if empty {
+                self.tabs.remove(tab_idx);
+                if self.active >= self.tabs.len() && self.active > 0 {
+                    self.active -= 1;
+                }
+            } else {
+                tab_idx += 1;
             }
-            self.active = active_id
-                .and_then(|id| self.tabs.iter().position(|t| t.entity_id() == id))
-                .unwrap_or_else(|| self.active.min(self.tabs.len() - 1));
+        }
+        if changed && self.tabs.is_empty() {
+            self.exited_check = false;
+            cx.quit();
+            return;
+        }
+        if changed {
+            self.marked_range = None;
+            self.marked_string.clear();
+            self.search = None;
         }
         self.exited_check = false;
         cx.notify();
     }
 
+    fn alloc_pane_id(&mut self) -> usize {
+        let id = self.next_pane_id;
+        self.next_pane_id += 1;
+        id
+    }
+
     fn active_session(&self, _cx: &App) -> Entity<TerminalSession> {
-        self.tabs[self.active.min(self.tabs.len().saturating_sub(1))].clone()
+        self.tabs[self.active.min(self.tabs.len().saturating_sub(1))].active_session()
     }
 
     fn shell_name(&self) -> String {
@@ -257,15 +442,14 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Entity<TerminalSession> {
         let metrics = *self.metrics_store.borrow();
-        let bounds = *self.bounds_store.borrow();
         let pad = self.config.padding;
-        let (cols, rows) = if bounds.size.width > px(0.0) && bounds.size.height > px(0.0) {
-            let w = (f32::from(bounds.size.width) - pad * 2.0).max(1.0);
-            let h = (f32::from(bounds.size.height) - pad * 2.0).max(1.0);
-            (
-                ((w / f32::from(metrics.width)).floor() as usize).max(2),
-                ((h / f32::from(metrics.height)).floor() as usize).max(1),
-            )
+        let active_dims = self.tabs.get(self.active).map(|tab| {
+            let session = tab.active_session();
+            let session = session.read(cx);
+            (session.cols, session.rows)
+        });
+        let (cols, rows) = if let Some(dims) = active_dims {
+            dims
         } else {
             let win = window.bounds();
             let w = (f32::from(win.size.width) - pad * 2.0).max(1.0);
@@ -311,26 +495,146 @@ impl AppView {
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_marked(window);
         self.search = None;
-        if self.command.is_some() {
-            // `--command` tabs run the same command in the same directory.
-            let session = self.spawn_session(None, window, cx);
-            self.tabs.push(session.clone());
-            self.active = self.tabs.len() - 1;
-            self.observe_session(&session, cx);
-            window.focus(&self.focus_handle, cx);
-            cx.notify();
-            return;
-        }
-        let cwd = self
-            .tabs
-            .get(self.active)
-            .and_then(|t| t.read(cx).cwd.clone());
+        let cwd = if self.command.is_some() {
+            None
+        } else {
+            self.tabs.get(self.active).and_then(|tab| tab.active_session().read(cx).cwd.clone())
+        };
         let session = self.spawn_session(cwd, window, cx);
-        self.tabs.push(session.clone());
+        let pane_id = self.alloc_pane_id();
+        self.tabs.push(Tab::single(pane_id, session.clone()));
         self.active = self.tabs.len() - 1;
         self.observe_session(&session, cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    fn activate_pane(&mut self, pane_id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.active_pane == pane_id {
+            return;
+        }
+        tab.active_pane = pane_id;
+        self.clear_marked(window);
+        self.search = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn session_by_id(&self, pane_id: usize) -> Option<Entity<TerminalSession>> {
+        self.tabs.get(self.active).and_then(|tab| tab.session(pane_id))
+    }
+
+    fn split_active(&mut self, dir: SplitDir, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let source = tab.active_session();
+        let target = tab.active_pane;
+        let cwd = source.read(cx).cwd.clone();
+        let session = self.spawn_session(cwd, window, cx);
+        let new_id = self.alloc_pane_id();
+        let tab = &mut self.tabs[self.active];
+        if tab.root.split_leaf(target, new_id, dir) {
+            tab.panes.push(Pane { id: new_id, session: session.clone() });
+            tab.active_pane = new_id;
+            self.observe_session(&session, cx);
+            self.clear_marked(window);
+            self.search = None;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    /// Close the active pane; closes the tab (or window) when it was the
+    /// last pane.
+    fn close_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        self.clear_marked(window);
+        self.search = None;
+        let tab_idx = self.active.min(self.tabs.len() - 1);
+        let pane_id = self.tabs[tab_idx].active_pane;
+        let empty = {
+            let tab = &mut self.tabs[tab_idx];
+            tab.root.remove_leaf(pane_id);
+            tab.panes.retain(|pane| pane.id != pane_id);
+            if !tab.panes.is_empty() && !tab.panes.iter().any(|p| p.id == tab.active_pane) {
+                tab.active_pane = tab.panes[0].id;
+            }
+            tab.panes.is_empty()
+        };
+        self.pane_bounds.remove(&pane_id);
+        if empty {
+            self.tabs.remove(tab_idx);
+            if self.tabs.is_empty() {
+                window.remove_window();
+                return;
+            }
+            self.active = self.active.min(self.tabs.len() - 1);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn cycle_pane(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let ids = tab.leaf_ids();
+        if ids.len() <= 1 {
+            return;
+        }
+        let current = ids.iter().position(|id| *id == tab.active_pane).unwrap_or(0) as isize;
+        let next = ids[((current + delta).rem_euclid(ids.len() as isize)) as usize];
+        tab.active_pane = next;
+        self.clear_marked(window);
+        self.search = None;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn focus_pane_dir(&mut self, dir: FocusDir, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let mut rects = Vec::new();
+        tab.root.collect_rects((0.0, 0.0, 1.0, 1.0), &mut rects);
+        let Some(&(_, cur)) = rects.iter().find(|(id, _)| *id == tab.active_pane) else {
+            return;
+        };
+        let (cx0, cy0) = (cur.0 + cur.2 / 2.0, cur.1 + cur.3 / 2.0);
+        let mut best: Option<(usize, f32)> = None;
+        for &(id, r) in &rects {
+            if id == tab.active_pane {
+                continue;
+            }
+            let (rx, ry) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
+            let (dx, dy) = (rx - cx0, ry - cy0);
+            let in_dir = match dir {
+                FocusDir::Left => dx < -0.01,
+                FocusDir::Right => dx > 0.01,
+                FocusDir::Up => dy < -0.01,
+                FocusDir::Down => dy > 0.01,
+            };
+            if !in_dir {
+                continue;
+            }
+            let dist = dx * dx + dy * dy;
+            if best.is_none_or(|(_, d)| dist < d) {
+                best = Some((id, dist));
+            }
+        }
+        if let Some((id, _)) = best {
+            tab.active_pane = id;
+            self.clear_marked(window);
+            self.search = None;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
     }
 
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -339,7 +643,10 @@ impl AppView {
         }
         self.clear_marked(window);
         self.search = None;
-        self.tabs.remove(index);
+        let removed = self.tabs.remove(index);
+        for pane in &removed.panes {
+            self.pane_bounds.remove(&pane.id);
+        }
         if self.tabs.is_empty() {
             window.remove_window();
             return;
@@ -624,6 +931,21 @@ impl AppView {
     fn act_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         self.close_tab(self.active, window, cx);
     }
+    fn act_close_pane(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_active_pane(window, cx);
+    }
+    fn act_split_right(&mut self, _: &SplitRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.split_active(SplitDir::Row, window, cx);
+    }
+    fn act_split_down(&mut self, _: &SplitDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.split_active(SplitDir::Column, window, cx);
+    }
+    fn act_prev_pane(&mut self, _: &PreviousPane, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_pane(-1, window, cx);
+    }
+    fn act_next_pane(&mut self, _: &NextPane, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_pane(1, window, cx);
+    }
     fn act_copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
         self.copy(cx);
     }
@@ -663,14 +985,30 @@ impl AppView {
         let m = &ks.modifiers;
         let key = ks.key.as_str();
 
+        // Cmd+Option+Arrow moves focus between split panes.
+        if m.platform && m.alt && !m.control {
+            let dir = match key {
+                "left" => Some(FocusDir::Left),
+                "right" => Some(FocusDir::Right),
+                "up" => Some(FocusDir::Up),
+                "down" => Some(FocusDir::Down),
+                _ => None,
+            };
+            if let Some(dir) = dir {
+                self.focus_pane_dir(dir, _window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         // Keys bound as app actions are handled by their action handlers;
         // ignore them here so nothing is sent to the PTY twice, but mark the
         // event handled so AppKit doesn't fall through to its own shortcuts.
         if m.platform && !m.control && !m.alt {
             match (key, m.shift) {
-                ("t", false) | ("w", false) | ("c", false) | ("v", false) | ("k", false)
-                | ("f", false) | ("=", _) | ("+", _) | ("-", false) | ("0", false)
-                | ("[", true) | ("]", true) => {
+                ("t", false) | ("w", _) | ("c", false) | ("v", false) | ("k", false)
+                | ("f", false) | ("d", _) | ("=", _) | ("+", _) | ("-", false) | ("0", false)
+                | ("[", _) | ("]", _) => {
                     cx.stop_propagation();
                     return;
                 }
@@ -724,22 +1062,39 @@ impl AppView {
     // Mouse
     // ------------------------------------------------------------------
 
-    fn on_mouse_down(
+    fn pane_bounds(&self, pane_id: usize) -> Bounds<Pixels> {
+        self.pane_bounds
+            .get(&pane_id)
+            .map(|bounds| *bounds.borrow())
+            .unwrap_or_default()
+    }
+
+    fn on_pane_mouse_down(
         &mut self,
+        pane_id: usize,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
-        let bounds = *self.bounds_store.borrow();
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.active_pane != pane_id)
+        {
+            self.activate_pane(pane_id, window, cx);
+        }
+        let bounds = self.pane_bounds(pane_id);
+        let Some(session) = self.session_by_id(pane_id) else {
+            return;
+        };
         if event.button == MouseButton::Left && event.modifiers.platform {
-            let link = self.active_session(cx).read(cx).link_at(event.position, bounds);
+            let link = session.read(cx).link_at(event.position, bounds);
             if let Some(url) = link {
                 cx.open_url(&url);
                 return;
             }
         }
-        let session = self.active_session(cx);
         session.update(cx, |s, cx| {
             if s.mouse_down(
                 event.position,
@@ -754,9 +1109,17 @@ impl AppView {
         cx.notify();
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let bounds = *self.bounds_store.borrow();
-        let session = self.active_session(cx);
+    fn on_pane_mouse_move(
+        &mut self,
+        pane_id: usize,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = self.pane_bounds(pane_id);
+        let Some(session) = self.session_by_id(pane_id) else {
+            return;
+        };
         session.update(cx, |s, cx| {
             if s.mouse_move(event.position, bounds, event.pressed_button, event.modifiers) {
                 cx.notify();
@@ -770,9 +1133,17 @@ impl AppView {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let bounds = *self.bounds_store.borrow();
-        let session = self.active_session(cx);
+    fn on_pane_mouse_up(
+        &mut self,
+        pane_id: usize,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = self.pane_bounds(pane_id);
+        let Some(session) = self.session_by_id(pane_id) else {
+            return;
+        };
         session.update(cx, |s, cx| {
             if s.mouse_up(event.position, bounds, event.button, event.modifiers) {
                 cx.notify();
@@ -781,8 +1152,14 @@ impl AppView {
         cx.notify();
     }
 
-    fn on_scroll_wheel(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let bounds = *self.bounds_store.borrow();
+    fn on_pane_scroll(
+        &mut self,
+        pane_id: usize,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = self.pane_bounds(pane_id);
         let metrics = *self.metrics_store.borrow();
         let line_h = metrics.height;
         let dy = event.delta.pixel_delta(line_h).y;
@@ -790,7 +1167,9 @@ impl AppView {
         if lines == 0 && dy != Pixels::ZERO {
             lines = if dy > Pixels::ZERO { 1 } else { -1 };
         }
-        let session = self.active_session(cx);
+        let Some(session) = self.session_by_id(pane_id) else {
+            return;
+        };
         session.update(cx, |s, cx| {
             if s.scroll(event.position, bounds, lines, event.modifiers) {
                 cx.notify();
@@ -809,7 +1188,13 @@ impl AppView {
             .tabs
             .iter()
             .enumerate()
-            .map(|(i, tab)| (tab.read(cx).display_title(), i == self.active))
+            .map(|(i, tab)| {
+                let mut title = tab.active_session().read(cx).display_title();
+                if tab.panes.len() > 1 {
+                    title = format!("{title} ({})", tab.panes.len());
+                }
+                (title, i == self.active)
+            })
             .collect();
 
         let mut bar = div()
@@ -988,31 +1373,155 @@ impl AppView {
         )
     }
 
-    fn render_terminal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let active = self.tabs.get(self.active).cloned();
+    fn render_terminal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tab_index = self.active.min(self.tabs.len().saturating_sub(1));
+        let Some(root) = self.tabs.get(tab_index).map(|tab| tab.root.clone()) else {
+            return div().flex_1().into_any_element();
+        };
+        let layout = self.render_layout(&root, tab_index, cx);
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .child(layout)
+            .into_any_element()
+    }
+
+    fn render_layout(
+        &mut self,
+        node: &LayoutNode,
+        tab_index: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            LayoutNode::Leaf(pane_id) => self.render_pane(tab_index, *pane_id, cx),
+            LayoutNode::Split { dir, ratio, first, second } => {
+                let divider_color = rgb(self.theme.tab_bar_background.to_hex());
+                let first_el = self.render_layout(first, tab_index, cx);
+                let second_el = self.render_layout(second, tab_index, cx);
+                let r1 = *ratio;
+                let r2 = 1.0 - *ratio;
+                match dir {
+                    SplitDir::Row => div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_grow(r1)
+                                .flex_basis(px(0.0))
+                                .min_w_0()
+                                .min_h_0()
+                                .h_full()
+                                .child(first_el),
+                        )
+                        .child(div().w(px(1.0)).h_full().flex_none().bg(divider_color))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_grow(r2)
+                                .flex_basis(px(0.0))
+                                .min_w_0()
+                                .min_h_0()
+                                .h_full()
+                                .child(second_el),
+                        )
+                        .into_any_element(),
+                    SplitDir::Column => div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_grow(r1)
+                                .flex_basis(px(0.0))
+                                .min_w_0()
+                                .min_h_0()
+                                .w_full()
+                                .child(first_el),
+                        )
+                        .child(div().h(px(1.0)).w_full().flex_none().bg(divider_color))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_grow(r2)
+                                .flex_basis(px(0.0))
+                                .min_w_0()
+                                .min_h_0()
+                                .w_full()
+                                .child(second_el),
+                        )
+                        .into_any_element(),
+                }
+            }
+        }
+    }
+
+    fn render_pane(
+        &mut self,
+        tab_index: usize,
+        pane_id: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(session) = self.tabs.get(tab_index).and_then(|tab| tab.session(pane_id)) else {
+            return div().into_any_element();
+        };
+        let is_active = self.active == tab_index
+            && self
+                .tabs
+                .get(tab_index)
+                .is_some_and(|tab| tab.active_pane == pane_id);
+        let theme = self.theme.clone();
         let focus = self.focus_handle.clone();
         let font_family = self.font_family.clone();
         let fallbacks = self.fallbacks.clone();
-        let preedit = if self.search.is_none() && self.marked_range.is_some() && !self.marked_string.is_empty() {
+        let preedit = if is_active
+            && self.search.is_none()
+            && self.marked_range.is_some()
+            && !self.marked_string.is_empty()
+        {
             Some(self.marked_string.clone())
         } else {
             None
         };
-        let search_overlay = self
-            .search
-            .as_ref()
-            .map(|s| (s.matches.clone(), s.current));
+        let search_overlay = if is_active {
+            self.search
+                .as_ref()
+                .map(|s| (s.matches.clone(), s.current))
+        } else {
+            None
+        };
         let font_size = px(self.font_size_px);
         let line_height = self.line_height;
         let padding = self.config.padding;
-        let bounds_store = self.bounds_store.clone();
+        let bounds_store = self
+            .pane_bounds
+            .entry(pane_id)
+            .or_insert_with(|| Rc::new(RefCell::new(Bounds::default())))
+            .clone();
         let metrics_store = self.metrics_store.clone();
         let entity = cx.entity();
+        let canvas_session = session.clone();
 
         let canvas = canvas(
             move |_bounds, _window, _cx| {},
             move |bounds, _state, window, cx| {
-                let metrics = term::compute_cell_metrics(window, &font_family, font_size, line_height);
+                let metrics =
+                    term::compute_cell_metrics(window, &font_family, font_size, line_height);
                 *metrics_store.borrow_mut() = metrics;
                 let pad = px(padding);
                 let inner = Bounds::new(
@@ -1023,47 +1532,101 @@ impl AppView {
                     ),
                 );
                 *bounds_store.borrow_mut() = inner;
-                let cols = ((f32::from(inner.size.width) / f32::from(metrics.width)).floor() as usize).max(2);
-                let rows = ((f32::from(inner.size.height) / f32::from(metrics.height)).floor() as usize).max(1);
-                if let Some(session) = &active {
-                    let focused = focus.is_focused(window);
-                    let overlay = search_overlay.as_ref().map(|(matches, current)| {
-                        render::SearchOverlay { matches: matches.as_slice(), current: *current }
-                    });
-                    session.update(cx, |s, cx| {
-                        s.resize(cols, rows, f32::from(metrics.width), f32::from(metrics.height));
-                        render::paint_terminal(
-                            s,
-                            inner,
-                            metrics,
-                            &font_family,
-                            &fallbacks,
-                            preedit.as_deref(),
-                            overlay,
-                            focused,
-                            window,
-                            cx,
-                        );
-                    });
+                let cols = ((f32::from(inner.size.width) / f32::from(metrics.width)).floor()
+                    as usize)
+                    .max(2);
+                let rows = ((f32::from(inner.size.height) / f32::from(metrics.height)).floor()
+                    as usize)
+                    .max(1);
+                let focused = is_active && focus.is_focused(window);
+                let overlay = search_overlay.as_ref().map(|(matches, current)| {
+                    render::SearchOverlay {
+                        matches: matches.as_slice(),
+                        current: *current,
+                    }
+                });
+                canvas_session.update(cx, |s, cx| {
+                    s.resize(cols, rows, f32::from(metrics.width), f32::from(metrics.height));
+                    render::paint_terminal(
+                        s,
+                        inner,
+                        metrics,
+                        &font_family,
+                        &fallbacks,
+                        preedit.as_deref(),
+                        overlay,
+                        focused,
+                        window,
+                        cx,
+                    );
+                });
+                if is_active {
+                    window.handle_input(
+                        &focus,
+                        ElementInputHandler::new(bounds, entity.clone()),
+                        cx,
+                    );
                 }
-                window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
             },
         );
 
+        let border_color = if is_active {
+            rgb(theme.mark_prompt.to_hex())
+        } else {
+            rgb(theme.tab_bar_background.to_hex())
+        };
+
         div()
-            .id("terminal-area")
+            .id(("pane", pane_id))
             .relative()
             .flex_1()
-            .w_full()
+            .min_w_0()
+            .min_h_0()
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
-            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
-            .on_scroll(cx.listener(Self::on_scroll_wheel))
+            .border_1()
+            .border_color(border_color)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.on_pane_mouse_down(pane_id, event, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.on_pane_mouse_down(pane_id, event, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.on_pane_mouse_down(pane_id, event, window, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                this.on_pane_mouse_move(pane_id, event, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                    this.on_pane_mouse_up(pane_id, event, window, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                    this.on_pane_mouse_up(pane_id, event, window, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                    this.on_pane_mouse_up(pane_id, event, window, cx);
+                }),
+            )
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, window, cx| {
+                this.on_pane_scroll(pane_id, event, window, cx);
+            }))
             .child(canvas.size_full())
             .into_any_element()
     }
@@ -1122,7 +1685,7 @@ impl Render for AppView {
         let title = self
             .tabs
             .get(self.active)
-            .map(|t| t.read(cx).display_title())
+            .map(|t| t.active_session().read(cx).display_title())
             .unwrap_or_else(|| "gpterm".into());
         let full_title = format!("{title} — gpterm");
         if full_title != self.last_title {
@@ -1156,6 +1719,11 @@ impl Render for AppView {
             .on_action(cx.listener(Self::act_prev_tab))
             .on_action(cx.listener(Self::act_next_tab))
             .on_action(cx.listener(Self::act_find))
+            .on_action(cx.listener(Self::act_close_pane))
+            .on_action(cx.listener(Self::act_split_right))
+            .on_action(cx.listener(Self::act_split_down))
+            .on_action(cx.listener(Self::act_prev_pane))
+            .on_action(cx.listener(Self::act_next_pane))
             .child(tab_bar)
             .child(
                 div()
@@ -1296,7 +1864,11 @@ impl EntityInputHandler for AppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let bounds = *self.bounds_store.borrow();
+        let bounds = self
+            .tabs
+            .get(self.active)
+            .map(|tab| self.pane_bounds(tab.active_pane))
+            .unwrap_or_default();
         let metrics = *self.metrics_store.borrow();
         if bounds.size.width <= px(0.0) || self.tabs.is_empty() {
             return Some(element_bounds);
@@ -1351,7 +1923,7 @@ mod tests {
 
     fn screen_text(view: &Entity<AppView>, cx: &mut TestAppContext) -> String {
         view.read_with(cx, |view, cx| {
-            let session = view.tabs[0].read(cx);
+            let session = view.tabs[0].active_session().read(cx);
             session
                 .term
                 .visible_rows()
@@ -1371,6 +1943,51 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         })
+    }
+
+    fn pane_screen_text(view: &Entity<AppView>, pane_id: usize, cx: &mut TestAppContext) -> String {
+        view.read_with(cx, |view, cx| {
+            let session = view.tabs[0]
+                .session(pane_id)
+                .expect("pane exists")
+                .read(cx);
+            session
+                .term
+                .visible_rows()
+                .iter()
+                .map(|row| {
+                    row.inner
+                        .iter()
+                        .filter(|sq| !matches!(sq.wide(), Wide::Spacer | Wide::LeadingSpacer))
+                        .map(|sq| match sq.c() {
+                            '\0' => ' ',
+                            c => c,
+                        })
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
+    fn wait_for_pane(
+        view: &Entity<AppView>,
+        pane_id: usize,
+        cx: &mut TestAppContext,
+        needle: &str,
+    ) -> String {
+        let mut text = String::new();
+        for _ in 0..100 {
+            text = pane_screen_text(view, pane_id, cx);
+            if text.contains(needle) {
+                return text;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        text
     }
 
     fn wait_for(view: &Entity<AppView>, cx: &mut TestAppContext, needle: &str) -> String {
@@ -1590,7 +2207,7 @@ mod tests {
 
         // Feed scrollback content with two matches, one far above the screen.
         vcx.update(|_, cx| {
-            let session = view.read(cx).tabs[0].clone();
+            let session = view.read(cx).tabs[0].active_session();
             session.update(cx, |session, cx| {
                 session.feed(b"needle first\r\n", cx);
                 for i in 0..80 {
@@ -1621,7 +2238,7 @@ mod tests {
         let current_visible = |view: &Entity<AppView>, vcx: &mut TestAppContext| -> (bool, bool, usize) {
             view.read_with(vcx, |view, cx| {
                 let search = view.search.as_ref().unwrap();
-                let session = view.tabs[0].read(cx);
+                let session = view.tabs[0].active_session().read(cx);
                 let idx = search.current.unwrap();
                 let m = search.matches[idx];
                 let base = session.term.lines_evicted() as i64 + session.term.history_size() as i64;
@@ -1686,7 +2303,7 @@ mod tests {
         vcx.run_until_parked();
 
         vcx.update(|_, cx| {
-            let session = view.read(cx).tabs[0].clone();
+            let session = view.read(cx).tabs[0].active_session();
             session.update(cx, |session, cx| {
                 session.feed("日本語のテスト\r\n".as_bytes(), cx);
                 cx.notify();
@@ -1713,6 +2330,134 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn split_panes_shortcuts_and_typing(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::app::bind_keys(cx));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        vcx.run_until_parked();
+
+        let state = |view: &Entity<AppView>, cx: &mut TestAppContext| -> (usize, usize, usize) {
+            view.read_with(cx, |view, _| {
+                let tab = &view.tabs[view.active];
+                (view.tabs.len(), tab.panes.len(), tab.active_pane)
+            })
+        };
+        let (_, _, p0) = state(&view, &mut vcx);
+
+        // Cmd+D: split side by side; the new pane becomes active.
+        vcx.simulate_keystrokes("cmd-d");
+        let (tabs, panes, p1) = state(&view, &mut vcx);
+        assert_eq!((tabs, panes), (1, 2));
+        assert_ne!(p1, p0);
+
+        // Typing goes to the new pane only.
+        vcx.simulate_keystrokes("r i g h t");
+        let text1 = wait_for_pane(&view, p1, &mut vcx, "right");
+        assert!(text1.contains("right"), "new pane screen:\n{text1}");
+        let text0 = pane_screen_text(&view, p0, &mut vcx);
+        assert!(!text0.contains("right"), "other pane got input:\n{text0}");
+
+        // Cmd+Shift+D: split the active pane horizontally (stacked).
+        vcx.simulate_keystrokes("cmd-shift-d");
+        let (tabs, panes, p2) = state(&view, &mut vcx);
+        assert_eq!((tabs, panes), (1, 3));
+        assert_ne!(p2, p1);
+        assert_ne!(p2, p0);
+        vcx.simulate_keystrokes("d o w n");
+        let text2 = wait_for_pane(&view, p2, &mut vcx, "down");
+        assert!(text2.contains("down"), "third pane screen:\n{text2}");
+
+        // Cmd+Option+Left moves focus to the left pane (p0).
+        vcx.simulate_keystrokes("cmd-alt-left");
+        let (_, _, active) = state(&view, &mut vcx);
+        assert_eq!(active, p0, "focus should move left to the first pane");
+        vcx.simulate_keystrokes("l e f t");
+        let text0 = wait_for_pane(&view, p0, &mut vcx, "left");
+        assert!(text0.contains("left"), "first pane screen:\n{text0}");
+
+        // Cmd+Option+Right moves focus to a pane on the right.
+        vcx.simulate_keystrokes("cmd-alt-right");
+        let (_, _, active) = state(&view, &mut vcx);
+        assert_ne!(active, p0, "focus should move right");
+
+        // Cmd+] cycles to another pane.
+        let before = active;
+        vcx.simulate_keystrokes("cmd-]");
+        let (_, _, after) = state(&view, &mut vcx);
+        assert_ne!(after, before);
+
+        // Cmd+W closes the active pane; the remaining panes stay.
+        vcx.simulate_keystrokes("cmd-w");
+        let (tabs, panes, active) = state(&view, &mut vcx);
+        assert_eq!((tabs, panes), (1, 2));
+        assert_ne!(active, after);
+        vcx.simulate_keystrokes("cmd-w");
+        let (tabs, panes, _) = state(&view, &mut vcx);
+        assert_eq!((tabs, panes), (1, 1));
+        // Closing the last pane closes the tab/window.
+        vcx.simulate_keystrokes("cmd-w");
+        let tabs = view.read_with(&vcx, |view, _| view.tabs.len());
+        assert_eq!(tabs, 0);
+    }
+
+    #[gpui::test]
+    async fn exiting_pane_is_removed_from_split(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::app::bind_keys(cx));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        vcx.run_until_parked();
+
+        let p0 = view.read_with(&vcx, |view, _| view.tabs[0].active_pane);
+        vcx.simulate_keystrokes("cmd-d");
+        let (panes, p1) = view.read_with(&vcx, |view, _| {
+            (view.tabs[0].panes.len(), view.tabs[0].active_pane)
+        });
+        assert_eq!(panes, 2);
+        assert_ne!(p1, p0);
+
+        // Ctrl+D makes cat exit; its pane disappears and focus returns to p0.
+        vcx.simulate_keystrokes("ctrl-d");
+        let mut settled = false;
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(20));
+            vcx.run_until_parked();
+            let (tabs, panes, active) = view.read_with(&vcx, |view, _| {
+                let tab = &view.tabs[view.active];
+                (view.tabs.len(), tab.panes.len(), tab.active_pane)
+            });
+            if tabs == 1 && panes == 1 && active == p0 {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "exited pane was not removed from the split");
+    }
+
+    #[gpui::test]
     async fn paste_uses_bracketed_paste_when_enabled(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         cx.update(|cx| crate::app::bind_keys(cx));
@@ -1735,7 +2480,7 @@ mod tests {
         // paste through Cmd+V. cat echoes the bracketed payload; the terminal
         // consumes the markers so only the text is visible.
         vcx.update(|_, cx| {
-            let session = view.read(cx).tabs[0].clone();
+            let session = view.read(cx).tabs[0].active_session();
             session.update(cx, |session, cx| {
                 session.feed(b"\x1b[?2004h", cx);
             });
