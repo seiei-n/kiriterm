@@ -133,7 +133,7 @@ jobs:
             desc "GPU-accelerated macOS terminal emulator with deep iTerm2 compatibility"
             homepage "https://github.com/seiei-n/kiriterm"
 
-            depends_on macos: ">= :sonoma"
+            depends_on macos: :sonoma
             depends_on arch: :arm64
 
             app "KiriTerm.app"
