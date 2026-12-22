@@ -26,6 +26,17 @@ struct ContextMenuState {
     y: Pixels,
 }
 
+/// State of an in-progress divider drag.
+#[derive(Clone, Copy)]
+struct DividerDrag {
+    tab: usize,
+    split_id: usize,
+    dir: SplitDir,
+    start: f32,
+    start_ratio: f32,
+    span: f32,
+}
+
 /// In-terminal search state (Cmd+F).
 #[derive(Default)]
 struct SearchUi {
@@ -57,6 +68,7 @@ enum FocusDir {
 enum LayoutNode {
     Leaf(usize),
     Split {
+        id: usize,
         dir: SplitDir,
         ratio: f32,
         first: Box<LayoutNode>,
@@ -66,10 +78,11 @@ enum LayoutNode {
 
 impl LayoutNode {
     /// Replace the leaf `target` with a split containing `target` and `new_id`.
-    fn split_leaf(&mut self, target: usize, new_id: usize, dir: SplitDir) -> bool {
+    fn split_leaf(&mut self, target: usize, new_id: usize, dir: SplitDir, split_id: usize) -> bool {
         match self {
             LayoutNode::Leaf(id) if *id == target => {
                 *self = LayoutNode::Split {
+                    id: split_id,
                     dir,
                     ratio: 0.5,
                     first: Box::new(LayoutNode::Leaf(target)),
@@ -79,8 +92,66 @@ impl LayoutNode {
             }
             LayoutNode::Leaf(_) => false,
             LayoutNode::Split { first, second, .. } => {
-                first.split_leaf(target, new_id, dir) || second.split_leaf(target, new_id, dir)
+                first.split_leaf(target, new_id, dir, split_id)
+                    || second.split_leaf(target, new_id, dir, split_id)
             }
+        }
+    }
+
+    fn split_ratio(&self, id: usize) -> Option<f32> {
+        match self {
+            LayoutNode::Leaf(_) => None,
+            LayoutNode::Split { id: sid, ratio, first, second, .. } => {
+                if *sid == id {
+                    Some(*ratio)
+                } else {
+                    first.split_ratio(id).or_else(|| second.split_ratio(id))
+                }
+            }
+        }
+    }
+
+    fn set_split_ratio(&mut self, id: usize, new_ratio: f32) -> bool {
+        match self {
+            LayoutNode::Leaf(_) => false,
+            LayoutNode::Split { id: sid, ratio, first, second, .. } => {
+                if *sid == id {
+                    *ratio = new_ratio;
+                    true
+                } else {
+                    first.set_split_ratio(id, new_ratio) || second.set_split_ratio(id, new_ratio)
+                }
+            }
+        }
+    }
+
+    /// Leaf ids under the first and second child of the split `id`.
+    fn split_leaves(&self, id: usize) -> Option<(Vec<usize>, Vec<usize>)> {
+        match self {
+            LayoutNode::Leaf(_) => None,
+            LayoutNode::Split { id: sid, first, second, .. } => {
+                if *sid == id {
+                    let mut a = Vec::new();
+                    let mut b = Vec::new();
+                    first.leaf_ids(&mut a);
+                    second.leaf_ids(&mut b);
+                    Some((a, b))
+                } else {
+                    first.split_leaves(id).or_else(|| second.split_leaves(id))
+                }
+            }
+        }
+    }
+
+    /// First split in the tree: (id, direction, ratio). Used by tests.
+    #[cfg(test)]
+    fn first_split(&self) -> Option<(usize, SplitDir, f32)> {
+        match self {
+            LayoutNode::Leaf(_) => None,
+            LayoutNode::Split { id, dir, ratio, first, second } => first
+                .first_split()
+                .or_else(|| second.first_split())
+                .or(Some((*id, *dir, *ratio))),
         }
     }
 
@@ -124,7 +195,7 @@ impl LayoutNode {
     fn collect_rects(&self, rect: (f32, f32, f32, f32), out: &mut Vec<(usize, (f32, f32, f32, f32))>) {
         match self {
             LayoutNode::Leaf(id) => out.push((*id, rect)),
-            LayoutNode::Split { dir, ratio, first, second } => {
+            LayoutNode::Split { dir, ratio, first, second, .. } => {
                 let (x, y, w, h) = rect;
                 match dir {
                     SplitDir::Row => {
@@ -223,6 +294,7 @@ pub struct AppView {
     tabs: Vec<Tab>,
     active: usize,
     next_pane_id: usize,
+    next_split_id: usize,
     focus_handle: FocusHandle,
     pane_bounds: HashMap<usize, Rc<RefCell<Bounds<Pixels>>>>,
     metrics_store: Rc<RefCell<CellMetrics>>,
@@ -238,6 +310,8 @@ pub struct AppView {
     hovered_annotation: Option<(usize, usize)>,
     /// Pane whose scrollbar thumb is being dragged.
     scrollbar_drag: Option<usize>,
+    /// In-progress divider drag (split resizing).
+    divider_drag: Option<DividerDrag>,
     last_title: String,
     exited_check: bool,
 }
@@ -312,6 +386,7 @@ impl AppView {
             tabs: Vec::new(),
             active: 0,
             next_pane_id: 0,
+            next_split_id: 0,
             focus_handle: cx.focus_handle(),
             pane_bounds: HashMap::new(),
             metrics_store: Rc::new(RefCell::new(metrics)),
@@ -325,6 +400,7 @@ impl AppView {
             context_menu: None,
             hovered_annotation: None,
             scrollbar_drag: None,
+            divider_drag: None,
             last_title: String::new(),
             exited_check: false,
         }
@@ -383,7 +459,10 @@ impl AppView {
             let exited_ids: Vec<usize> = self.tabs[tab_idx]
                 .panes
                 .iter()
-                .filter(|pane| pane.session.read(cx).exited)
+                .filter(|pane| {
+                    let session = pane.session.read(cx);
+                    session.exited && session.error.is_none()
+                })
                 .map(|pane| pane.id)
                 .collect();
             if exited_ids.is_empty() {
@@ -431,6 +510,12 @@ impl AppView {
     fn alloc_pane_id(&mut self) -> usize {
         let id = self.next_pane_id;
         self.next_pane_id += 1;
+        id
+    }
+
+    fn alloc_split_id(&mut self) -> usize {
+        let id = self.next_split_id;
+        self.next_split_id += 1;
         id
     }
 
@@ -508,6 +593,7 @@ impl AppView {
         self.context_menu = None;
         self.hovered_annotation = None;
         self.scrollbar_drag = None;
+        self.divider_drag = None;
         if self.marked_range.take().is_some() {
             self.marked_string.clear();
             window.notify_text_input_changed(&self.focus_handle);
@@ -558,8 +644,9 @@ impl AppView {
         let cwd = source.read(cx).cwd.clone();
         let session = self.spawn_session(cwd, window, cx);
         let new_id = self.alloc_pane_id();
+        let split_id = self.alloc_split_id();
         let tab = &mut self.tabs[self.active];
-        if tab.root.split_leaf(target, new_id, dir) {
+        if tab.root.split_leaf(target, new_id, dir, split_id) {
             tab.panes.push(Pane { id: new_id, session: session.clone() });
             tab.active_pane = new_id;
             self.observe_session(&session, cx);
@@ -1124,6 +1211,73 @@ impl AppView {
     // Mouse
     // ------------------------------------------------------------------
 
+    fn start_divider_drag(
+        &mut self,
+        tab_index: usize,
+        split_id: usize,
+        dir: SplitDir,
+        pos: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(tab_index) else {
+            return;
+        };
+        let Some((first_ids, second_ids)) = tab.root.split_leaves(split_id) else {
+            return;
+        };
+        let mut min = f32::MAX;
+        let mut max = f32::MIN;
+        for id in first_ids.iter().chain(second_ids.iter()) {
+            let b = self.pane_bounds(*id);
+            let (lo, hi) = match dir {
+                SplitDir::Row => (f32::from(b.left()), f32::from(b.right())),
+                SplitDir::Column => (f32::from(b.top()), f32::from(b.bottom())),
+            };
+            min = min.min(lo);
+            max = max.max(hi);
+        }
+        let span = (max - min).max(40.0);
+        let Some(start_ratio) = tab.root.split_ratio(split_id) else {
+            return;
+        };
+        let start = match dir {
+            SplitDir::Row => f32::from(pos.x),
+            SplitDir::Column => f32::from(pos.y),
+        };
+        self.divider_drag = Some(DividerDrag { tab: tab_index, split_id, dir, start, start_ratio, span });
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn on_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.divider_drag else {
+            return;
+        };
+        let pos = match drag.dir {
+            SplitDir::Row => f32::from(event.position.x),
+            SplitDir::Column => f32::from(event.position.y),
+        };
+        let new_ratio = (drag.start_ratio + (pos - drag.start) / drag.span).clamp(0.08, 0.92);
+        if let Some(tab) = self.tabs.get_mut(drag.tab) {
+            if tab.root.set_split_ratio(drag.split_id, new_ratio) {
+                cx.notify();
+            }
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_root_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.divider_drag.take().is_some() {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
     fn pane_bounds(&self, pane_id: usize) -> Bounds<Pixels> {
         self.pane_bounds
             .get(&pane_id)
@@ -1172,6 +1326,9 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.divider_drag.is_some() {
+            return;
+        }
         window.focus(&self.focus_handle, cx);
         if self
             .tabs
@@ -1236,6 +1393,9 @@ impl AppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.divider_drag.is_some() {
+            return;
+        }
         let bounds = self.pane_bounds(pane_id);
         let Some(session) = self.session_by_id(pane_id) else {
             return;
@@ -1297,6 +1457,9 @@ impl AppView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.divider_drag.is_some() {
+            return;
+        }
         if self.scrollbar_drag == Some(pane_id) {
             self.scrollbar_drag = None;
             cx.notify();
@@ -1719,75 +1882,121 @@ impl AppView {
     ) -> AnyElement {
         match node {
             LayoutNode::Leaf(pane_id) => self.render_pane(tab_index, *pane_id, cx),
-            LayoutNode::Split { dir, ratio, first, second } => {
+            LayoutNode::Split { id, dir, ratio, first, second } => {
                 let divider_color = rgb(self.theme.tab_bar_background.to_hex());
+                let hover_color = rgb(self.theme.mark_prompt.to_hex());
                 let first_el = self.render_layout(first, tab_index, cx);
                 let second_el = self.render_layout(second, tab_index, cx);
                 let r1 = *ratio;
                 let r2 = 1.0 - *ratio;
+                let split_id = *id;
                 match dir {
-                    SplitDir::Row => div()
-                        .flex()
-                        .flex_row()
-                        .flex_1()
-                        .w_full()
-                        .min_w_0()
-                        .min_h_0()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_grow(r1)
-                                .flex_basis(px(0.0))
-                                .min_w_0()
-                                .min_h_0()
-                                .h_full()
-                                .child(first_el),
-                        )
-                        .child(div().w(px(1.0)).h_full().flex_none().bg(divider_color))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_grow(r2)
-                                .flex_basis(px(0.0))
-                                .min_w_0()
-                                .min_h_0()
-                                .h_full()
-                                .child(second_el),
-                        )
-                        .into_any_element(),
-                    SplitDir::Column => div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .w_full()
-                        .min_w_0()
-                        .min_h_0()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_grow(r1)
-                                .flex_basis(px(0.0))
-                                .min_w_0()
-                                .min_h_0()
-                                .w_full()
-                                .child(first_el),
-                        )
-                        .child(div().h(px(1.0)).w_full().flex_none().bg(divider_color))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_grow(r2)
-                                .flex_basis(px(0.0))
-                                .min_w_0()
-                                .min_h_0()
-                                .w_full()
-                                .child(second_el),
-                        )
-                        .into_any_element(),
+                    SplitDir::Row => {
+                        let divider = div()
+                            .id(("divider", split_id))
+                            .w(px(4.0))
+                            .h_full()
+                            .flex_none()
+                            .bg(divider_color)
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .hover(move |style| style.bg(hover_color))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                                    this.start_divider_drag(
+                                        tab_index,
+                                        split_id,
+                                        SplitDir::Row,
+                                        event.position,
+                                        cx,
+                                    );
+                                }),
+                            );
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .w_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_grow(r1)
+                                    .flex_basis(px(0.0))
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .h_full()
+                                    .child(first_el),
+                            )
+                            .child(divider)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_grow(r2)
+                                    .flex_basis(px(0.0))
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .h_full()
+                                    .child(second_el),
+                            )
+                            .into_any_element()
+                    }
+                    SplitDir::Column => {
+                        let divider = div()
+                            .id(("divider", split_id))
+                            .h(px(4.0))
+                            .w_full()
+                            .flex_none()
+                            .bg(divider_color)
+                            .cursor(CursorStyle::ResizeUpDown)
+                            .hover(move |style| style.bg(hover_color))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                                    this.start_divider_drag(
+                                        tab_index,
+                                        split_id,
+                                        SplitDir::Column,
+                                        event.position,
+                                        cx,
+                                    );
+                                }),
+                            );
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .w_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_grow(r1)
+                                    .flex_basis(px(0.0))
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .w_full()
+                                    .child(first_el),
+                            )
+                            .child(divider)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_grow(r2)
+                                    .flex_basis(px(0.0))
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .w_full()
+                                    .child(second_el),
+                            )
+                            .into_any_element()
+                    }
                 }
             }
         }
@@ -2041,6 +2250,8 @@ impl Render for AppView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
+            .on_mouse_move(cx.listener(Self::on_root_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .on_action(cx.listener(Self::act_new_tab))
             .on_action(cx.listener(Self::act_close_tab))
             .on_action(cx.listener(Self::act_copy))
@@ -2239,13 +2450,17 @@ impl EntityInputHandler for AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppView, CliOptions};
+    use super::{AppView, CliOptions, SplitDir};
     use gpui::{
         AppContext, Entity, EntityInputHandler, Modifiers, MouseButton, TestAppContext,
         VisualTestContext, WindowOptions, point, px,
     };
     use rio_vt::crosswords::square::Wide;
     use std::time::Duration;
+
+    /// Many tests spawn real PTYs; serialize them so parallel test threads
+    /// don't hit transient process/fd limits.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn test_cli_with(command: Vec<&str>) -> CliOptions {
         CliOptions {
@@ -2261,7 +2476,10 @@ mod tests {
 
     fn screen_text(view: &Entity<AppView>, cx: &mut TestAppContext) -> String {
         view.read_with(cx, |view, cx| {
-            let session = view.tabs[0].active_session().read(cx);
+            let Some(tab) = view.tabs.first() else {
+                return String::new();
+            };
+            let session = tab.active_session().read(cx);
             session
                 .term
                 .visible_rows()
@@ -2285,10 +2503,10 @@ mod tests {
 
     fn pane_screen_text(view: &Entity<AppView>, pane_id: usize, cx: &mut TestAppContext) -> String {
         view.read_with(cx, |view, cx| {
-            let session = view.tabs[0]
-                .session(pane_id)
-                .expect("pane exists")
-                .read(cx);
+            let Some(session) = view.tabs.first().and_then(|tab| tab.session(pane_id)) else {
+                return String::new();
+            };
+            let session = session.read(cx);
             session
                 .term
                 .visible_rows()
@@ -2343,6 +2561,7 @@ mod tests {
 
     #[gpui::test]
     async fn typing_reaches_pty_and_echoes(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cx.executor().allow_parking();
         let window = cx
             .update(|cx| {
@@ -2379,6 +2598,7 @@ mod tests {
 
     #[gpui::test]
     async fn ime_composition_is_held_until_commit(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cx.executor().allow_parking();
         let window = cx
             .update(|cx| {
@@ -2426,6 +2646,7 @@ mod tests {
 
     #[gpui::test]
     async fn tab_shortcuts_work(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cx.executor().allow_parking();
         cx.update(|cx| crate::app::bind_keys(cx));
         let window = cx
@@ -2468,6 +2689,7 @@ mod tests {
 
     #[gpui::test]
     async fn special_keys_are_encoded_for_the_pty(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cx.executor().allow_parking();
         cx.update(|cx| crate::app::bind_keys(cx));
         // `cat -v` prints control bytes visibly (e.g. ESC as ^[, Ctrl-A as ^A)
@@ -2526,6 +2748,7 @@ mod tests {
 
     #[gpui::test]
     async fn search_finds_scrolls_and_cycles_matches(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cx.executor().allow_parking();
         cx.update(|cx| crate::app::bind_keys(cx));
         let window = cx
@@ -2623,6 +2846,7 @@ mod tests {
 
     #[gpui::test]
     async fn search_accepts_ime_text(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cx.executor().allow_parking();
         cx.update(|cx| crate::app::bind_keys(cx));
         let window = cx
@@ -2669,6 +2893,7 @@ mod tests {
 
     #[gpui::test]
     async fn split_panes_shortcuts_and_typing(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cx.executor().allow_parking();
         cx.update(|cx| crate::app::bind_keys(cx));
         let window = cx
@@ -2752,6 +2977,7 @@ mod tests {
 
     #[gpui::test]
     async fn exiting_pane_is_removed_from_split(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cx.executor().allow_parking();
         cx.update(|cx| crate::app::bind_keys(cx));
         let window = cx
@@ -2797,6 +3023,7 @@ mod tests {
 
     #[gpui::test]
     async fn drag_selection_copies_on_select(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cx.executor().allow_parking();
         cx.update(|cx| crate::app::bind_keys(cx));
         let window = cx
@@ -2851,6 +3078,7 @@ mod tests {
 
     #[gpui::test]
     async fn right_click_opens_context_menu(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cx.executor().allow_parking();
         cx.update(|cx| crate::app::bind_keys(cx));
         let window = cx
@@ -2889,6 +3117,7 @@ mod tests {
 
     #[gpui::test]
     async fn cursor_blinks_when_idle_and_resets_on_input(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cx.executor().allow_parking();
         cx.update(|cx| crate::app::bind_keys(cx));
         let window = cx
@@ -2925,6 +3154,7 @@ mod tests {
 
     #[gpui::test]
     async fn copy_to_clipboard_and_annotations(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cx.executor().allow_parking();
         cx.update(|cx| crate::app::bind_keys(cx));
         let window = cx
@@ -3003,6 +3233,7 @@ mod tests {
 
     #[gpui::test]
     async fn scrollbar_drag_scrolls_history(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cx.executor().allow_parking();
         cx.update(|cx| crate::app::bind_keys(cx));
         let window = cx
@@ -3070,7 +3301,72 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn divider_drag_resizes_split_panes(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::app::bind_keys(cx));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        vcx.run_until_parked();
+
+        // Split side by side and drag the divider 120px to the right.
+        vcx.simulate_keystrokes("cmd-d");
+        // A no-op mouse move forces the window to redraw so pane bounds
+        // reflect the new layout.
+        vcx.simulate_mouse_move(point(px(1.0), px(1.0)), None, Modifiers::default());
+        let (split_id, p0, p1) = view.read_with(&vcx, |view, _| {
+            let tab = &view.tabs[0];
+            let (id, dir, _) = tab.root.first_split().expect("split exists");
+            assert_eq!(dir, SplitDir::Row);
+            let ids = tab.leaf_ids();
+            (id, ids[0], ids[1])
+        });
+        let (b0, b1) = view.read_with(&vcx, |view, _| (view.pane_bounds(p0), view.pane_bounds(p1)));
+        assert!(b0.size.width > px(0.0) && b1.size.width > px(0.0));
+        let mid_x = px((f32::from(b0.right()) + f32::from(b1.left())) / 2.0);
+        let mid_y = px(f32::from(b0.origin.y) + f32::from(b0.size.height) / 2.0);
+        let start = point(mid_x, mid_y);
+
+        vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        assert!(
+            view.read_with(&vcx, |view, _| view.divider_drag.is_some()),
+            "mouse down on the divider should start a drag"
+        );
+        let end = point(mid_x + px(120.0), mid_y);
+        vcx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        let ratio = view.read_with(&vcx, |view, _| {
+            view.tabs[0].root.split_ratio(split_id).unwrap()
+        });
+        assert!(
+            ratio > 0.55,
+            "ratio should increase after dragging right (got {ratio}, panes {:?} / {:?})",
+            b0.size,
+            b1.size
+        );
+
+        vcx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        assert!(view.read_with(&vcx, |view, _| view.divider_drag.is_none()));
+        let (b0b, b1b) = view.read_with(&vcx, |view, _| (view.pane_bounds(p0), view.pane_bounds(p1)));
+        assert!(
+            b0b.size.width > b0.size.width && b1b.size.width < b1.size.width,
+            "panes should resize after the drag"
+        );
+    }
+
+    #[gpui::test]
     async fn paste_uses_bracketed_paste_when_enabled(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         cx.executor().allow_parking();
         cx.update(|cx| crate::app::bind_keys(cx));
         let window = cx
