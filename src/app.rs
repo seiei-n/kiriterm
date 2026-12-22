@@ -11,9 +11,18 @@ use gpui::*;
 use crate::config::Config;
 use crate::shell_integration::{self, Installed};
 use crate::term::input::InputOptions;
-use crate::term::{self, CellMetrics, SpawnOptions, TerminalSession, render};
+use crate::term::{self, CellMetrics, SearchMatch, SpawnOptions, TerminalSession, render};
 use crate::theme::Theme;
-use crate::{ClearBuffer, CloseTab, Copy, DecreaseFontSize, IncreaseFontSize, NewTab, NextTab, Paste, PreviousTab, ResetFontSize};
+use crate::{ClearBuffer, CloseTab, Copy, DecreaseFontSize, Find, IncreaseFontSize, NewTab, NextTab, Paste, PreviousTab, ResetFontSize};
+
+/// In-terminal search state (Cmd+F).
+#[derive(Default)]
+struct SearchUi {
+    query: String,
+    matches: Rc<Vec<SearchMatch>>,
+    current: Option<usize>,
+    invalid: bool,
+}
 
 /// Command line overrides passed from `main`.
 #[derive(Clone, Debug, Default)]
@@ -39,6 +48,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-0", ResetFontSize, None),
         KeyBinding::new("cmd-shift-[", PreviousTab, None),
         KeyBinding::new("cmd-shift-]", NextTab, None),
+        KeyBinding::new("cmd-f", Find, None),
     ]);
 }
 
@@ -60,6 +70,7 @@ pub struct AppView {
     default_cwd: Option<PathBuf>,
     marked_range: Option<Range<usize>>,
     marked_string: String,
+    search: Option<SearchUi>,
     last_title: String,
     exited_check: bool,
 }
@@ -142,6 +153,7 @@ impl AppView {
             default_cwd,
             marked_range: None,
             marked_string: String::new(),
+            search: None,
             last_title: String::new(),
             exited_check: false,
         }
@@ -298,6 +310,7 @@ impl AppView {
 
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_marked(window);
+        self.search = None;
         if self.command.is_some() {
             // `--command` tabs run the same command in the same directory.
             let session = self.spawn_session(None, window, cx);
@@ -325,6 +338,7 @@ impl AppView {
             return;
         }
         self.clear_marked(window);
+        self.search = None;
         self.tabs.remove(index);
         if self.tabs.is_empty() {
             window.remove_window();
@@ -341,6 +355,7 @@ impl AppView {
     fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index < self.tabs.len() {
             self.clear_marked(window);
+            self.search = None;
             self.active = index;
             window.focus(&self.focus_handle, cx);
             cx.notify();
@@ -353,6 +368,7 @@ impl AppView {
         }
         let len = self.tabs.len() as isize;
         self.clear_marked(window);
+        self.search = None;
         self.active = ((self.active as isize + delta).rem_euclid(len)) as usize;
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -370,13 +386,207 @@ impl AppView {
     fn paste(&mut self, cx: &mut Context<Self>) {
         self.marked_range = None;
         self.marked_string.clear();
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let session = self.active_session(cx);
-            session.update(cx, |s, cx| {
-                s.paste(&text);
-                cx.notify();
-            });
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if let Some(search) = self.search.as_mut() {
+            let single_line: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+            search.query.push_str(&single_line);
+            self.update_search(cx);
             cx.notify();
+            return;
+        }
+        let session = self.active_session(cx);
+        session.update(cx, |s, cx| {
+            s.paste(&text);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------
+    // Search (Cmd+F)
+    // ------------------------------------------------------------------
+
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_none() {
+            self.search = Some(SearchUi::default());
+            self.marked_range = None;
+            self.marked_string.clear();
+            window.notify_text_input_changed(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.take().is_some() {
+            self.marked_range = None;
+            self.marked_string.clear();
+            window.notify_text_input_changed(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    /// Re-run the search for the current query and jump to the first match
+    /// at or after the top of the viewport.
+    fn update_search(&mut self, cx: &mut Context<Self>) {
+        let Some(query) = self.search.as_ref().map(|s| s.query.clone()) else {
+            return;
+        };
+        if query.is_empty() {
+            if let Some(search) = self.search.as_mut() {
+                search.matches = Rc::new(Vec::new());
+                search.current = None;
+                search.invalid = false;
+            }
+            cx.notify();
+            return;
+        }
+        let session = self.active_session(cx);
+        let result = session.read(cx).search_all(&query);
+        let view_top = {
+            let s = session.read(cx);
+            let base = s.term.lines_evicted() as i64 + s.term.history_size() as i64;
+            base - s.term.display_offset() as i64
+        };
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        match result {
+            Ok(matches) => {
+                let matches = Rc::new(matches);
+                search.invalid = false;
+                search.current = if matches.is_empty() {
+                    None
+                } else {
+                    Some(matches.iter().position(|m| m.abs_start >= view_top).unwrap_or(0))
+                };
+                search.matches = matches;
+            }
+            Err(()) => {
+                search.invalid = true;
+                search.matches = Rc::new(Vec::new());
+                search.current = None;
+            }
+        }
+        self.scroll_to_current_match(cx);
+        cx.notify();
+    }
+
+    fn scroll_to_current_match(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = self.search.as_ref() else {
+            return;
+        };
+        let Some(idx) = search.current else {
+            return;
+        };
+        let Some(m) = search.matches.get(idx).copied() else {
+            return;
+        };
+        let session = self.active_session(cx);
+        session.update(cx, |s, cx| {
+            s.scroll_to_abs_line(m.abs_start);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn search_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let len = search.matches.len();
+        if len == 0 {
+            return;
+        }
+        let current = search.current.unwrap_or(0);
+        let next = if forward {
+            (current + 1) % len
+        } else {
+            (current + len - 1) % len
+        };
+        search.current = Some(next);
+        self.scroll_to_current_match(cx);
+    }
+
+    fn act_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_search(window, cx);
+    }
+
+    fn handle_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let m = &ks.modifiers;
+        let key = ks.key.as_str();
+        cx.stop_propagation();
+        if m.platform {
+            match key {
+                "g" => {
+                    self.search_step(!m.shift, cx);
+                }
+                "f" => {
+                    // Already open; keep the query as-is.
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key {
+            "escape" => {
+                self.close_search(window, cx);
+                return;
+            }
+            "enter" | "return" => {
+                self.search_step(!m.shift, cx);
+                return;
+            }
+            "up" => {
+                self.search_step(false, cx);
+                return;
+            }
+            "down" => {
+                self.search_step(true, cx);
+                return;
+            }
+            "backspace" => {
+                if m.control || m.alt {
+                    // Ctrl+W / Option+Backspace: delete the last word.
+                    if let Some(search) = self.search.as_mut() {
+                        let trimmed = search.query.trim_end();
+                        let cut = trimmed
+                            .rfind(|c: char| c.is_whitespace())
+                            .map(|i| i + 1)
+                            .unwrap_or(0);
+                        search.query.truncate(cut);
+                    }
+                } else if let Some(search) = self.search.as_mut() {
+                    search.query.pop();
+                }
+                self.update_search(cx);
+                return;
+            }
+            "u" if m.control => {
+                if let Some(search) = self.search.as_mut() {
+                    search.query.clear();
+                }
+                self.update_search(cx);
+                return;
+            }
+            _ => {}
+        }
+        if let Some(ch) = ks.key_char.as_deref() {
+            if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
+                if let Some(search) = self.search.as_mut() {
+                    search.query.push_str(ch);
+                }
+                self.update_search(cx);
+            }
         }
     }
 
@@ -445,6 +655,10 @@ impl AppView {
     // ------------------------------------------------------------------
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_some() {
+            self.handle_search_key(event, _window, cx);
+            return;
+        }
         let ks = &event.keystroke;
         let m = &ks.modifiers;
         let key = ks.key.as_str();
@@ -455,7 +669,8 @@ impl AppView {
         if m.platform && !m.control && !m.alt {
             match (key, m.shift) {
                 ("t", false) | ("w", false) | ("c", false) | ("v", false) | ("k", false)
-                | ("=", _) | ("+", _) | ("-", false) | ("0", false) | ("[", true) | ("]", true) => {
+                | ("f", false) | ("=", _) | ("+", _) | ("-", false) | ("0", false)
+                | ("[", true) | ("]", true) => {
                     cx.stop_propagation();
                     return;
                 }
@@ -663,16 +878,130 @@ impl AppView {
         bar.into_any_element()
     }
 
+    fn render_search_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let search = self.search.as_ref()?;
+        let theme = self.theme.clone();
+        let query_empty = search.query.is_empty() && self.marked_string.is_empty();
+        let text: String = if query_empty {
+            "Search (regex)".to_string()
+        } else {
+            format!("{}{}", search.query, self.marked_string)
+        };
+        let text_color = if query_empty {
+            rgb(theme.tab_inactive_text.to_hex())
+        } else {
+            rgb(theme.tab_text.to_hex())
+        };
+        let status = if search.query.is_empty() {
+            String::new()
+        } else if search.invalid {
+            "Invalid regex".to_string()
+        } else if search.matches.is_empty() {
+            "No matches".to_string()
+        } else {
+            format!("{}/{}", search.current.map(|i| i + 1).unwrap_or(0), search.matches.len())
+        };
+        let status_color = if search.invalid {
+            rgb(theme.ansi[1].to_hex())
+        } else {
+            rgb(theme.tab_inactive_text.to_hex())
+        };
+        let border = if search.invalid {
+            rgb(theme.ansi[1].to_hex())
+        } else {
+            rgb(theme.mark_prompt.to_hex())
+        };
+        let button_color = rgb(theme.tab_text.to_hex());
+        let hover_bg = rgb(theme.tab_active_background.to_hex());
+
+        Some(
+            div()
+                .id("search-bar")
+                .occlude()
+                .absolute()
+                .top(px(8.0))
+                .right(px(16.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .h(px(28.0))
+                .px_2()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .bg(rgb(theme.tab_bar_background.to_hex()))
+                .text_sm()
+                .shadow_lg()
+                .child(
+                    div()
+                        .min_w(px(200.0))
+                        .max_w(px(360.0))
+                        .truncate()
+                        .text_color(text_color)
+                        .child(text),
+                )
+                .child(div().text_color(status_color).child(status))
+                .child(
+                    div()
+                        .id("search-prev")
+                        .px_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(button_color)
+                        .hover(move |style| style.bg(hover_bg))
+                        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.search_step(false, cx);
+                        }))
+                        .child("↑"),
+                )
+                .child(
+                    div()
+                        .id("search-next")
+                        .px_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(button_color)
+                        .hover(move |style| style.bg(hover_bg))
+                        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.search_step(true, cx);
+                        }))
+                        .child("↓"),
+                )
+                .child(
+                    div()
+                        .id("search-close")
+                        .px_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(button_color)
+                        .hover(move |style| style.bg(hover_bg))
+                        .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.close_search(window, cx);
+                        }))
+                        .child("×"),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_terminal(&self, cx: &mut Context<Self>) -> AnyElement {
         let active = self.tabs.get(self.active).cloned();
         let focus = self.focus_handle.clone();
         let font_family = self.font_family.clone();
         let fallbacks = self.fallbacks.clone();
-        let preedit = if self.marked_range.is_some() && !self.marked_string.is_empty() {
+        let preedit = if self.search.is_none() && self.marked_range.is_some() && !self.marked_string.is_empty() {
             Some(self.marked_string.clone())
         } else {
             None
         };
+        let search_overlay = self
+            .search
+            .as_ref()
+            .map(|s| (s.matches.clone(), s.current));
         let font_size = px(self.font_size_px);
         let line_height = self.line_height;
         let padding = self.config.padding;
@@ -698,6 +1027,9 @@ impl AppView {
                 let rows = ((f32::from(inner.size.height) / f32::from(metrics.height)).floor() as usize).max(1);
                 if let Some(session) = &active {
                     let focused = focus.is_focused(window);
+                    let overlay = search_overlay.as_ref().map(|(matches, current)| {
+                        render::SearchOverlay { matches: matches.as_slice(), current: *current }
+                    });
                     session.update(cx, |s, cx| {
                         s.resize(cols, rows, f32::from(metrics.width), f32::from(metrics.height));
                         render::paint_terminal(
@@ -707,6 +1039,7 @@ impl AppView {
                             &font_family,
                             &fallbacks,
                             preedit.as_deref(),
+                            overlay,
                             focused,
                             window,
                             cx,
@@ -800,6 +1133,7 @@ impl Render for AppView {
         let theme = self.theme.clone();
         let tab_bar = self.render_tab_bar(cx);
         let terminal = self.render_terminal(cx);
+        let search_bar = self.render_search_bar(cx);
 
         div()
             .id("gpterm-root")
@@ -821,8 +1155,19 @@ impl Render for AppView {
             .on_action(cx.listener(Self::act_reset))
             .on_action(cx.listener(Self::act_prev_tab))
             .on_action(cx.listener(Self::act_next_tab))
+            .on_action(cx.listener(Self::act_find))
             .child(tab_bar)
-            .child(terminal)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .child(terminal)
+                    .children(search_bar),
+            )
     }
 }
 
@@ -879,6 +1224,14 @@ impl EntityInputHandler for AppView {
         if let Some(text) = item.text() {
             self.marked_range = None;
             self.marked_string.clear();
+            if let Some(search) = self.search.as_mut() {
+                let single_line: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                search.query.push_str(&single_line);
+                self.update_search(cx);
+                window.notify_text_input_changed(&self.focus_handle);
+                cx.notify();
+                return;
+            }
             let session = self.active_session(cx);
             session.update(cx, |s, cx| {
                 s.paste(&text);
@@ -899,11 +1252,17 @@ impl EntityInputHandler for AppView {
         self.marked_range = None;
         self.marked_string.clear();
         if !text.is_empty() {
-            let session = self.active_session(cx);
-            session.update(cx, |s, cx| {
-                s.write_bytes(text.as_bytes());
-                cx.notify();
-            });
+            if let Some(search) = self.search.as_mut() {
+                let single_line: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                search.query.push_str(&single_line);
+                self.update_search(cx);
+            } else {
+                let session = self.active_session(cx);
+                session.update(cx, |s, cx| {
+                    s.write_bytes(text.as_bytes());
+                    cx.notify();
+                });
+            }
         }
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
@@ -1208,6 +1567,149 @@ mod tests {
         vcx.simulate_input("あ");
         let text = wait_for(&view, &mut vcx, "M-^A");
         assert!(text.contains("M-^A"), "UTF-8 input missing:\n{text}");
+    }
+
+    #[gpui::test]
+    async fn search_finds_scrolls_and_cycles_matches(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::app::bind_keys(cx));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        vcx.run_until_parked();
+
+        // Feed scrollback content with two matches, one far above the screen.
+        vcx.update(|_, cx| {
+            let session = view.read(cx).tabs[0].clone();
+            session.update(cx, |session, cx| {
+                session.feed(b"needle first\r\n", cx);
+                for i in 0..80 {
+                    session.feed(format!("filler line {i}\r\n").as_bytes(), cx);
+                }
+                session.feed(b"needle second\r\n", cx);
+                cx.notify();
+            });
+        });
+
+        // Cmd+F opens the search bar; typing goes to the query, not the PTY.
+        vcx.simulate_keystrokes("cmd-f");
+        assert!(view.read_with(&vcx, |view, _| view.search.is_some()));
+        vcx.simulate_keystrokes("n e e d l e");
+        let (query, count, invalid, current) = view.read_with(&vcx, |view, _| {
+            let search = view.search.as_ref().unwrap();
+            (
+                search.query.clone(),
+                search.matches.len(),
+                search.invalid,
+                search.current,
+            )
+        });
+        assert_eq!(query, "needle");
+        assert!(!invalid);
+        assert_eq!(count, 2);
+        assert!(current.is_some());
+        let current_visible = |view: &Entity<AppView>, vcx: &mut TestAppContext| -> (bool, bool, usize) {
+            view.read_with(vcx, |view, cx| {
+                let search = view.search.as_ref().unwrap();
+                let session = view.tabs[0].read(cx);
+                let idx = search.current.unwrap();
+                let m = search.matches[idx];
+                let base = session.term.lines_evicted() as i64 + session.term.history_size() as i64;
+                let offset = session.term.display_offset() as i64;
+                let rows = session.term.screen_lines() as i64;
+                let top = base - offset;
+                (m.abs_start >= top && m.abs_start < top + rows, offset > 0, idx)
+            })
+        };
+        let (visible, _, first_idx) = current_visible(&view, &mut vcx);
+        assert!(visible, "current match should be scrolled into view");
+        // Typing in the search bar must not reach cat (no extra echo).
+        std::thread::sleep(Duration::from_millis(120));
+        vcx.run_until_parked();
+        let text = screen_text(&view, &mut vcx);
+        assert_eq!(text.matches("needle").count(), 1, "screen was:\n{text}");
+
+        // Enter moves to the other match, scrolling it into view.
+        vcx.simulate_keystrokes("enter");
+        let (visible2, scrolled2, second_idx) = current_visible(&view, &mut vcx);
+        assert_ne!(second_idx, first_idx);
+        assert!(visible2, "next match should be scrolled into view");
+        let _ = scrolled2;
+
+        // Shift+Enter goes back to the previous match.
+        vcx.simulate_keystrokes("shift-enter");
+        let back = view.read_with(&vcx, |view, _| view.search.as_ref().unwrap().current.unwrap());
+        assert_eq!(back, first_idx);
+
+        // An invalid regex is reported instead of panicking.
+        vcx.simulate_keystrokes("backspace backspace backspace backspace backspace backspace");
+        vcx.simulate_input("(");
+        let (q, invalid) = view.read_with(&vcx, |view, _| {
+            let s = view.search.as_ref().unwrap();
+            (s.query.clone(), s.invalid)
+        });
+        assert_eq!(q, "(");
+        assert!(invalid);
+
+        // Escape closes the search and returns input to the terminal.
+        vcx.simulate_keystrokes("escape");
+        assert!(view.read_with(&vcx, |view, _| view.search.is_none()));
+    }
+
+    #[gpui::test]
+    async fn search_accepts_ime_text(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::app::bind_keys(cx));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            let session = view.read(cx).tabs[0].clone();
+            session.update(cx, |session, cx| {
+                session.feed("日本語のテスト\r\n".as_bytes(), cx);
+                cx.notify();
+            });
+        });
+        vcx.simulate_keystrokes("cmd-f");
+        vcx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.replace_and_mark_text_in_range(None, "にほん", None, window, cx);
+                view.replace_text_in_range(None, "日本", window, cx);
+            });
+        });
+        let (query, count) = view.read_with(&vcx, |view, _| {
+            let s = view.search.as_ref().unwrap();
+            (s.query.clone(), s.matches.len())
+        });
+        assert_eq!(query, "日本");
+        assert_eq!(count, 1);
+        std::thread::sleep(Duration::from_millis(100));
+        vcx.run_until_parked();
+        // The query text was not sent to cat.
+        let text = screen_text(&view, &mut vcx);
+        assert_eq!(text.matches("日本").count(), 1, "screen was:\n{text}");
     }
 
     #[gpui::test]

@@ -17,7 +17,8 @@ use rio_vt::ansi::{ClearMode, CursorShape};
 use rio_vt::performer::handler::Handler;
 use rio_vt::config::colors::ColorRgb;
 use rio_vt::crosswords::grid::Scroll;
-use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
+use rio_vt::crosswords::pos::{Column, Direction, Line, Pos, Side};
+use rio_vt::crosswords::search::{RegexIter, RegexSearch};
 use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
 use rio_vt::event::{EventListener, RioEvent, WindowId};
 use rio_vt::performer::handler::Processor;
@@ -79,6 +80,15 @@ pub enum MarkKind {
     Command,
     /// User mark (`OSC 1337;SetMark`).
     User,
+}
+
+/// A search match in stable absolute grid coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub abs_start: i64,
+    pub start_col: usize,
+    pub abs_end: i64,
+    pub end_col: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -649,6 +659,58 @@ impl TerminalSession {
             true
         } else {
             false
+        }
+    }
+
+    /// Search the whole scrollback + screen with a regular expression.
+    /// Matching is case-insensitive unless the pattern contains uppercase
+    /// letters (same behaviour as Alacritty/Rio). Returns `Err(())` for an
+    /// invalid regex.
+    pub fn search_all(&self, query: &str) -> Result<Vec<SearchMatch>, ()> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut regex = RegexSearch::new(query).map_err(|_| ())?;
+        let history = self.term.history_size() as i32;
+        let screen_lines = self.term.screen_lines() as i32;
+        let columns = self.term.columns();
+        if screen_lines <= 0 || columns == 0 {
+            return Ok(Vec::new());
+        }
+        let start = Pos::new(Line(-history), Column(0));
+        let end = Pos::new(Line(screen_lines - 1), Column(columns - 1));
+        let base = self.term.lines_evicted() as i64 + self.term.history_size() as i64;
+        let mut matches = Vec::new();
+        for m in RegexIter::new(start, end, Direction::Right, &self.term, &mut regex) {
+            let s = *m.start();
+            let e = *m.end();
+            matches.push(SearchMatch {
+                abs_start: base + s.row.0 as i64,
+                start_col: s.col.0,
+                abs_end: base + e.row.0 as i64,
+                end_col: e.col.0,
+            });
+            if matches.len() >= 50_000 {
+                break;
+            }
+        }
+        Ok(matches)
+    }
+
+    /// Scroll the viewport so that the given absolute line is visible.
+    pub fn scroll_to_abs_line(&mut self, abs_line: i64) {
+        let base = self.term.lines_evicted() as i64 + self.term.history_size() as i64;
+        let offset = self.term.display_offset() as i64;
+        let rows = self.term.screen_lines() as i64;
+        let top = base - offset;
+        if abs_line >= top && abs_line < top + rows {
+            return;
+        }
+        // Put the target about a third of the way down the viewport.
+        let new_offset = (base - abs_line + rows / 3).clamp(0, self.term.history_size() as i64);
+        let delta = new_offset - offset;
+        if delta != 0 {
+            self.term.scroll_display(Scroll::Delta(delta as i32));
         }
     }
 

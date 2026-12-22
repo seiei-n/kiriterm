@@ -20,7 +20,7 @@ use rio_vt::crosswords::square::{Square, Wide};
 use rio_vt::crosswords::style::{Style, StyleFlags};
 use rio_vt::event::TerminalDamage;
 
-use super::{CellMetrics, MarkKind, TerminalSession};
+use super::{CellMetrics, MarkKind, SearchMatch, TerminalSession};
 use crate::theme::{Rgb, Theme};
 
 fn hsla(c: Rgb) -> Hsla {
@@ -221,6 +221,12 @@ struct CursorPaint {
 }
 
 /// Paint the whole terminal into `bounds`.
+/// Search matches to highlight in the visible viewport.
+pub struct SearchOverlay<'a> {
+    pub matches: &'a [SearchMatch],
+    pub current: Option<usize>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_terminal(
     session: &mut TerminalSession,
@@ -229,6 +235,7 @@ pub fn paint_terminal(
     font_family: &SharedString,
     fallbacks: &FontFallbacks,
     preedit: Option<&str>,
+    search: Option<SearchOverlay<'_>>,
     focused: bool,
     window: &mut Window,
     cx: &mut App,
@@ -252,6 +259,7 @@ pub fn paint_terminal(
 
     let offset = session.term.display_offset() as i32;
     let base_abs = session.term.lines_evicted() as i64 + session.term.history_size() as i64;
+    let visible_top = base_abs - offset as i64;
     let cursor = session.term.cursor();
     let cursor_shape = session.cursor_shape_override.unwrap_or(cursor.content);
     let cursor_point = cursor.pos;
@@ -276,6 +284,34 @@ pub fn paint_terminal(
     let mut block_cursor: Option<(Bounds<Pixels>, Hsla)> = None;
     let mut current: Option<Batch> = None;
     let highlight_cursor_line = session.highlight_cursor_line;
+
+    // Precompute search highlight column ranges per visible row.
+    let mut search_rows: Vec<Vec<(usize, usize, bool)>> = vec![Vec::new(); rows.len()];
+    let search_bg = Hsla { a: 0.35, ..hsla(theme.ansi[3]) };
+    let search_current_bg = Hsla { a: 0.75, ..hsla(theme.ansi[3]) };
+    if let Some(overlay) = &search {
+        let visible_bottom = visible_top + rows.len() as i64;
+        for (idx, m) in overlay.matches.iter().enumerate() {
+            if m.abs_end < visible_top || m.abs_start >= visible_bottom {
+                continue;
+            }
+            let is_current = overlay.current == Some(idx);
+            let first = m.abs_start.max(visible_top);
+            let last = m.abs_end.min(visible_bottom - 1);
+            for abs in first..=last {
+                let row = (abs - visible_top) as usize;
+                let start_col = if abs == m.abs_start { m.start_col } else { 0 };
+                let end_col = if abs == m.abs_end {
+                    m.end_col
+                } else {
+                    session.cols.saturating_sub(1)
+                };
+                if start_col <= end_col {
+                    search_rows[row].push((start_col, end_col, is_current));
+                }
+            }
+        }
+    }
 
     for (row_idx, row) in rows.iter().enumerate() {
         let mut bg_run: Option<(usize, usize, Hsla)> = None;
@@ -321,6 +357,12 @@ pub fn paint_terminal(
             let selected = selection_range.is_some_and(|s| s.contains(cell_pos));
             if selected {
                 bg = Some(palette.selection);
+            }
+            if let Some((_, _, is_current)) = search_rows[row_idx]
+                .iter()
+                .find(|(start, end, _)| col >= *start && col <= *end)
+            {
+                bg = Some(if *is_current { search_current_bg } else { search_bg });
             }
             if highlight_cursor_line
                 && cursor_point.row.0 == row_idx as i32 - offset
@@ -452,7 +494,6 @@ pub fn paint_terminal(
         }
 
         // Prompt / user marks.
-        let visible_top = base_abs - offset as i64;
         let visible_bottom = visible_top + visible_rows as i64;
         for mark in &session.marks {
             if mark.abs_line < visible_top || mark.abs_line >= visible_bottom {
@@ -491,7 +532,7 @@ pub fn paint_terminal(
             ));
             let visible = visible_rows as f32;
             let total = visible + history as f32;
-            let thumb_h = (track_h * visible / total).clamp(24.0, track_h);
+            let thumb_h = (track_h * visible / total).clamp(track_h.min(24.0), track_h);
             let frac = (history as f32 - offset as f32) / history as f32;
             let thumb_y = f32::from(bounds.origin.y) + (track_h - thumb_h) * frac;
             let thumb_color = Hsla { a: 0.35, ..hsla(theme.foreground) };

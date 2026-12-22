@@ -25,6 +25,7 @@ actions!(
         ResetFontSize,
         PreviousTab,
         NextTab,
+        Find,
         Quit,
     ]
 );
@@ -130,6 +131,8 @@ fn main() {
             Menu::new("Edit").items([
                 MenuItem::action("Copy", Copy),
                 MenuItem::action("Paste", Paste),
+                MenuItem::separator(),
+                MenuItem::action("Find…", Find),
             ]),
             Menu::new("View").items([
                 MenuItem::action("Increase Font Size", IncreaseFontSize),
