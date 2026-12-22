@@ -91,6 +91,16 @@ pub struct SearchMatch {
     pub end_col: usize,
 }
 
+/// A note attached to a range of cells on a line (OSC 1337 annotations).
+#[derive(Clone, Debug)]
+pub struct Annotation {
+    pub abs_line: i64,
+    pub col: usize,
+    pub length: usize,
+    pub message: String,
+    pub hidden: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Mark {
     /// Absolute line index in the scrollback ring (`lines_evicted + history + line`).
@@ -204,6 +214,8 @@ pub struct TerminalSession {
     pub highlight_cursor_line: bool,
     pub cursor_shape_override: Option<CursorShape>,
     pub marks: Vec<Mark>,
+    pub annotations: Vec<Annotation>,
+    pub open_annotation: Option<usize>,
     pub last_exit_code: Option<i32>,
     pub images: HashMap<u64, Arc<RenderImage>>,
     pub cols: usize,
@@ -254,6 +266,8 @@ impl TerminalSession {
             highlight_cursor_line: false,
             cursor_shape_override: None,
             marks: Vec::new(),
+            annotations: Vec::new(),
+            open_annotation: None,
             last_exit_code: None,
             images: HashMap::new(),
             cols,
@@ -389,6 +403,35 @@ impl TerminalSession {
         self.handle_rio_events(cx);
         self.term.damage_event_in_flight = false;
         self.trim_marks();
+        self.trim_annotations();
+    }
+
+    fn trim_annotations(&mut self) {
+        let min_abs = self.term.lines_evicted() as i64;
+        if !self.annotations.first().is_some_and(|a| a.abs_line < min_abs) {
+            return;
+        }
+        let old_open = self.open_annotation;
+        let open_removed = old_open.is_some_and(|idx| {
+            self.annotations
+                .get(idx)
+                .is_some_and(|a| a.abs_line < min_abs)
+        });
+        let mut removed_before_open = 0usize;
+        let mut kept = Vec::with_capacity(self.annotations.len());
+        for (idx, annotation) in self.annotations.drain(..).enumerate() {
+            if annotation.abs_line >= min_abs {
+                kept.push(annotation);
+            } else if old_open.is_some_and(|open| idx < open) {
+                removed_before_open += 1;
+            }
+        }
+        self.annotations = kept;
+        self.open_annotation = if open_removed {
+            None
+        } else {
+            old_open.map(|open| open - removed_before_open)
+        };
     }
 
     fn on_pty_closed(&mut self) {
@@ -435,9 +478,38 @@ impl TerminalSession {
             Iterm2Event::ClearScrollback => {
                 self.term.clear_saved_history();
                 self.trim_marks();
+                self.trim_annotations();
             }
             Iterm2Event::Copy(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            Iterm2Event::CopyCaptureComplete { name: _, text } => {
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                cx.write_to_clipboard(ClipboardItem::new_string(normalized));
+            }
+            Iterm2Event::AddAnnotation { message, length, x, y, hidden } => {
+                let base = self.term.lines_evicted() as i64 + self.term.history_size() as i64;
+                let (col, abs_line) = if let (Some(x), Some(y)) = (x, y) {
+                    let offset = self.term.display_offset() as i64;
+                    (x.max(0) as usize, base - offset + y)
+                } else {
+                    let cursor = self.term.cursor();
+                    (cursor.pos.col.0, base + cursor.pos.row.0 as i64)
+                };
+                let col = col.min(self.cols.saturating_sub(1));
+                let length = length
+                    .unwrap_or_else(|| self.cols.saturating_sub(col).max(1))
+                    .max(1);
+                self.annotations.push(Annotation {
+                    abs_line,
+                    col,
+                    length,
+                    message,
+                    hidden,
+                });
+                if !hidden {
+                    self.open_annotation = Some(self.annotations.len() - 1);
+                }
             }
             Iterm2Event::RequestAttention(_) => self.attention = true,
             Iterm2Event::Badge(text) => {
@@ -674,6 +746,7 @@ impl TerminalSession {
     pub fn clear_scrollback(&mut self) {
         self.term.clear_saved_history();
         self.trim_marks();
+        self.trim_annotations();
     }
 
     pub fn jump_to_prompt(&mut self, forward: bool) -> bool {

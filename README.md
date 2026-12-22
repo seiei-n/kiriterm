@@ -49,6 +49,8 @@ GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロ
 | OSC 1337 `RemoteHost` / `SetUserVar` / `ShellIntegrationVersion` | ✅ 保持 |
 | OSC 1337 `ClearScrollback` | ✅ |
 | OSC 1337 `Copy=:base64` | ✅ クリップボードへコピー |
+| OSC 1337 `CopyToClipboard=name` … `EndCopy` | ✅ 間のテキストを画面に出さずクリップボードへ（`\r\n` は `\n` に正規化） |
+| OSC 1337 `AddAnnotation` / `AddHiddenAnnotation` / `AddNote` | ✅ 行末マーカー＋注釈範囲の下線＋ポップアップ（`AddAnnotation` は即表示、Hidden はホバーで表示、Esc で閉じる） |
 | OSC 1337 `Badge=base64` | ✅ 右下にバッジ描画 |
 | OSC 1337 `RequestAttention` | ✅ フラグ記録 |
 | OSC 1337 `HighlightCursorLine=yes/no` | ✅ カーソル行ハイライト |
@@ -64,7 +66,6 @@ GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロ
 
 ### 未対応（今後の余地）
 - 分割ペインのドラッグリサイズ（現状は 50/50 固定）、tmux 統合、プロファイル / ホットキーウィンドウ
-- `CopyToClipboard` / `EndCopy`、注釈 (`AddAnnotation`) などの表示系コマンド
 
 ## ビルドと実行
 
@@ -175,10 +176,10 @@ scripts/bundle.sh     gpterm.app 生成
   CSI u でエンコードします。
 
 ## テスト
-`cargo test` で 33 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
+`cargo test` で 37 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
 `.itermcolors` パース、設定パース、キーエンコード（iTerm2 キーマップ / Kitty プロトコル）、シェル統合スクリプトに加え、
 GPUI のテストウィンドウ上で実際にキー入力をシミュレートして PTY への入力・エコー・タブ操作・IME の未確定/確定・
 ブラケットペースト、特殊キー（Cmd+←/→、Option+←、Ctrl+Space、矢印、Shift+Tab、Backspace、UTF-8）の
 PTY 到達、検索（ヒストリ全体のマッチ・スクロール・前後移動・無効な正規表現・IME 検索）を検証する
 E2E テスト、分割ペイン（作成・入力の振り分け・フォーカス移動・閉じる・終了ペインの自動除去）、
-選択時自動コピー、右クリックメニュー、カーソル点滅を含みます。
+選択時自動コピー、右クリックメニュー、カーソル点滅、`CopyToClipboard`/`EndCopy`、注釈を含みます。

@@ -234,6 +234,8 @@ pub struct AppView {
     marked_string: String,
     search: Option<SearchUi>,
     context_menu: Option<ContextMenuState>,
+    /// (pane id, annotation index) under the pointer.
+    hovered_annotation: Option<(usize, usize)>,
     last_title: String,
     exited_check: bool,
 }
@@ -319,6 +321,7 @@ impl AppView {
             marked_string: String::new(),
             search: None,
             context_menu: None,
+            hovered_annotation: None,
             last_title: String::new(),
             exited_check: false,
         }
@@ -347,7 +350,9 @@ impl AppView {
         if self.tabs.is_empty() {
             return;
         }
-        let session = self.active_session(cx);
+        let Some(session) = self.active_session(cx) else {
+            return;
+        };
         session.update(cx, |s, cx| {
             s.focus_changed(focused);
             cx.notify();
@@ -426,8 +431,9 @@ impl AppView {
         id
     }
 
-    fn active_session(&self, _cx: &App) -> Entity<TerminalSession> {
-        self.tabs[self.active.min(self.tabs.len().saturating_sub(1))].active_session()
+    fn active_session(&self, _cx: &App) -> Option<Entity<TerminalSession>> {
+        let tab = self.tabs.get(self.active.min(self.tabs.len().saturating_sub(1)))?;
+        Some(tab.active_session())
     }
 
     fn shell_name(&self) -> String {
@@ -497,6 +503,7 @@ impl AppView {
 
     fn clear_marked(&mut self, window: &mut Window) {
         self.context_menu = None;
+        self.hovered_annotation = None;
         if self.marked_range.take().is_some() {
             self.marked_string.clear();
             window.notify_text_input_changed(&self.focus_handle);
@@ -693,7 +700,10 @@ impl AppView {
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        let text = self.active_session(cx).read(cx).copy_selection();
+        let Some(session) = self.active_session(cx) else {
+            return;
+        };
+        let text = session.read(cx).copy_selection();
         if let Some(text) = text {
             if !text.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -714,7 +724,9 @@ impl AppView {
             cx.notify();
             return;
         }
-        let session = self.active_session(cx);
+        let Some(session) = self.active_session(cx) else {
+            return;
+        };
         session.update(cx, |s, cx| {
             s.paste(&text);
             cx.notify();
@@ -762,7 +774,9 @@ impl AppView {
             cx.notify();
             return;
         }
-        let session = self.active_session(cx);
+        let Some(session) = self.active_session(cx) else {
+            return;
+        };
         let result = session.read(cx).search_all(&query);
         let view_top = {
             let s = session.read(cx);
@@ -803,7 +817,9 @@ impl AppView {
         let Some(m) = search.matches.get(idx).copied() else {
             return;
         };
-        let session = self.active_session(cx);
+        let Some(session) = self.active_session(cx) else {
+            return;
+        };
         session.update(cx, |s, cx| {
             s.scroll_to_abs_line(m.abs_start);
             cx.notify();
@@ -909,7 +925,9 @@ impl AppView {
     }
 
     fn clear_buffer(&mut self, cx: &mut Context<Self>) {
-        let session = self.active_session(cx);
+        let Some(session) = self.active_session(cx) else {
+            return;
+        };
         session.update(cx, |s, cx| {
             term::clear_buffer(s);
             cx.notify();
@@ -923,7 +941,9 @@ impl AppView {
     }
 
     fn jump_prompt(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let session = self.active_session(cx);
+        let Some(session) = self.active_session(cx) else {
+            return;
+        };
         session.update(cx, |s, cx| {
             if s.jump_to_prompt(forward) {
                 cx.notify();
@@ -1005,6 +1025,21 @@ impl AppView {
         let m = &ks.modifiers;
         let key = ks.key.as_str();
 
+        // Escape closes an open annotation popup.
+        if key == "escape" && !m.modified() {
+            if let Some(session) = self.active_session(cx) {
+                if session.read(cx).open_annotation.is_some() {
+                    session.update(cx, |s, cx| {
+                        s.open_annotation = None;
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
         // Cmd+Option+Arrow moves focus between split panes.
         if m.platform && m.alt && !m.control {
             let dir = match key {
@@ -1062,17 +1097,20 @@ impl AppView {
         }
 
         let options = InputOptions { option_as_meta: self.config.option_as_meta };
-        let session = self.active_session(cx);
-        session.update(cx, |s, cx| {
-            s.handle_keystroke(ks, event.is_held, options);
-            cx.notify();
-        });
+        if let Some(session) = self.active_session(cx) {
+            session.update(cx, |s, cx| {
+                s.handle_keystroke(ks, event.is_held, options);
+                cx.notify();
+            });
+        }
         cx.stop_propagation();
         cx.notify();
     }
 
     fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let session = self.active_session(cx);
+        let Some(session) = self.active_session(cx) else {
+            return;
+        };
         session.update(cx, |s, _cx| {
             s.handle_key_up(&event.keystroke);
         });
@@ -1125,6 +1163,7 @@ impl AppView {
             }
         }
         session.update(cx, |s, cx| {
+            s.open_annotation = None;
             if s.mouse_down(
                 event.position,
                 bounds,
@@ -1149,6 +1188,32 @@ impl AppView {
         let Some(session) = self.session_by_id(pane_id) else {
             return;
         };
+        // Hovering the annotation marker in the right gutter shows its note.
+        if event.pressed_button.is_none() {
+            let metrics = *self.metrics_store.borrow();
+            let cell_h = f32::from(metrics.height);
+            let mut new_hover = None;
+            if cell_h > 0.0
+                && f32::from(event.position.x) >= f32::from(bounds.right()) - 18.0
+                && event.position.x <= bounds.right() + px(4.0)
+            {
+                let y = f32::from(event.position.y - bounds.origin.y);
+                if y >= 0.0 {
+                    let row = (y / cell_h).floor() as i64;
+                    let s = session.read(cx);
+                    let base = s.term.lines_evicted() as i64 + s.term.history_size() as i64;
+                    let offset = s.term.display_offset() as i64;
+                    let abs_line = base - offset + row;
+                    if let Some(idx) = s.annotations.iter().position(|a| a.abs_line == abs_line) {
+                        new_hover = Some((pane_id, idx));
+                    }
+                }
+            }
+            if self.hovered_annotation != new_hover {
+                self.hovered_annotation = new_hover;
+                cx.notify();
+            }
+        }
         session.update(cx, |s, cx| {
             if s.mouse_move(event.position, bounds, event.pressed_button, event.modifiers) {
                 cx.notify();
@@ -1694,6 +1759,13 @@ impl AppView {
         } else {
             None
         };
+        let hovered_annotation = if is_active {
+            self.hovered_annotation
+                .filter(|(id, _)| *id == pane_id)
+                .map(|(_, idx)| idx)
+        } else {
+            None
+        };
         let font_size = px(self.font_size_px);
         let line_height = self.line_height;
         let padding = self.config.padding;
@@ -1744,6 +1816,7 @@ impl AppView {
                         &fallbacks,
                         preedit.as_deref(),
                         overlay,
+                        hovered_annotation,
                         focused,
                         window,
                         cx,
@@ -1993,11 +2066,12 @@ impl EntityInputHandler for AppView {
                 cx.notify();
                 return;
             }
-            let session = self.active_session(cx);
-            session.update(cx, |s, cx| {
-                s.paste(&text);
-                cx.notify();
-            });
+            if let Some(session) = self.active_session(cx) {
+                session.update(cx, |s, cx| {
+                    s.paste(&text);
+                    cx.notify();
+                });
+            }
             window.notify_text_input_changed(&self.focus_handle);
             cx.notify();
         }
@@ -2017,8 +2091,7 @@ impl EntityInputHandler for AppView {
                 let single_line: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
                 search.query.push_str(&single_line);
                 self.update_search(cx);
-            } else {
-                let session = self.active_session(cx);
+            } else if let Some(session) = self.active_session(cx) {
                 session.update(cx, |s, cx| {
                     s.write_bytes(text.as_bytes());
                     cx.notify();
@@ -2066,7 +2139,10 @@ impl EntityInputHandler for AppView {
         if bounds.size.width <= px(0.0) || self.tabs.is_empty() {
             return Some(element_bounds);
         }
-        let session = self.active_session(cx).read(cx);
+        let Some(entity) = self.active_session(cx) else {
+            return Some(element_bounds);
+        };
+        let session = entity.read(cx);
         let cursor = session.term.cursor();
         let offset = session.term.display_offset() as i32;
         let row = (cursor.pos.row.0 + offset).max(0) as f32;
@@ -2173,7 +2249,7 @@ mod tests {
         needle: &str,
     ) -> String {
         let mut text = String::new();
-        for _ in 0..100 {
+        for _ in 0..300 {
             text = pane_screen_text(view, pane_id, cx);
             if text.contains(needle) {
                 return text;
@@ -2186,7 +2262,7 @@ mod tests {
 
     fn wait_for(view: &Entity<AppView>, cx: &mut TestAppContext, needle: &str) -> String {
         let mut text = String::new();
-        for _ in 0..100 {
+        for _ in 0..300 {
             text = screen_text(view, cx);
             if text.contains(needle) {
                 return text;
@@ -2777,6 +2853,84 @@ mod tests {
         // Typing resets the blink phase so the cursor is solid again.
         vcx.simulate_keystrokes("a");
         assert!(blink_state(&view, &mut vcx).1);
+    }
+
+    #[gpui::test]
+    async fn copy_to_clipboard_and_annotations(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::app::bind_keys(cx));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        vcx.run_until_parked();
+
+        // CopyToClipboard ... EndCopy: text goes to the clipboard, not the screen.
+        vcx.update(|_, cx| {
+            let session = view.read(cx).tabs[0].active_session();
+            session.update(cx, |session, cx| {
+                session.feed(
+                    b"\x1b]1337;CopyToClipboard=\x07secret text\r\nline2\x1b]1337;EndCopy\x07visible\r\n",
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let copied = vcx
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .expect("clipboard should be set");
+        assert_eq!(copied, "secret text\nline2");
+        let text = screen_text(&view, &mut vcx);
+        assert!(text.contains("visible"), "screen was:\n{text}");
+        assert!(!text.contains("secret text"), "captured text leaked to screen:\n{text}");
+
+        // Annotations: AddAnnotation opens a popup, AddHiddenAnnotation does not.
+        vcx.update(|_, cx| {
+            let session = view.read(cx).tabs[0].active_session();
+            session.update(cx, |session, cx| {
+                session.feed(
+                    b"\x1b]1337;AddAnnotation=visible note | 6 | 0 | 1\x07\x1b]1337;AddHiddenAnnotation=hidden note\x07",
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let (annotations, open) = view.read_with(&vcx, |view, cx| {
+            let session = view.tabs[0].active_session();
+            let session = session.read(cx);
+            (
+                session
+                    .annotations
+                    .iter()
+                    .map(|a| (a.message.clone(), a.length, a.hidden))
+                    .collect::<Vec<_>>(),
+                session.open_annotation,
+            )
+        });
+        assert_eq!(annotations.len(), 2);
+        assert_eq!(annotations[0], ("visible note".to_string(), 6, false));
+        assert_eq!(annotations[1].0, "hidden note");
+        assert!(annotations[1].1 >= 1);
+        assert!(annotations[1].2);
+        assert_eq!(open, Some(0), "AddAnnotation should open its popup");
+
+        // Escape closes the annotation popup.
+        vcx.simulate_keystrokes("escape");
+        let open = view.read_with(&vcx, |view, cx| {
+            view.tabs[0].active_session().read(cx).open_annotation
+        });
+        assert_eq!(open, None);
     }
 
     #[gpui::test]

@@ -56,6 +56,19 @@ pub enum Iterm2Event {
     },
     ClearScrollback,
     Copy(String),
+    /// A `CopyToClipboard=... ... EndCopy` capture completed.
+    CopyCaptureComplete {
+        name: String,
+        text: String,
+    },
+    /// `AddAnnotation` / `AddHiddenAnnotation`.
+    AddAnnotation {
+        message: String,
+        length: Option<usize>,
+        x: Option<i64>,
+        y: Option<i64>,
+        hidden: bool,
+    },
     RequestAttention(Attention),
     Badge(String),
     HighlightCursorLine(bool),
@@ -83,10 +96,19 @@ struct Multipart {
     data: Vec<u8>,
 }
 
+/// Cap on captured clipboard data (8 MiB) to bound memory use.
+const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+
+struct Capture {
+    name: String,
+    data: Vec<u8>,
+}
+
 /// Streaming OSC filter.
 pub struct Iterm2Filter {
     pending: Vec<u8>,
     multipart: Option<Multipart>,
+    capture: Option<Capture>,
     /// Events collected by the flattened [`Iterm2Filter::feed`] API.
     #[allow(dead_code)]
     pub events: Vec<Iterm2Event>,
@@ -97,6 +119,7 @@ impl Default for Iterm2Filter {
         Self {
             pending: Vec::new(),
             multipart: None,
+            capture: None,
             events: Vec::new(),
         }
     }
@@ -126,7 +149,15 @@ impl Iterm2Filter {
                 while i < len && data[i] != 0x1b {
                     i += 1;
                 }
-                bytes.extend_from_slice(&data[start..i]);
+                if let Some(capture) = self.capture.as_mut() {
+                    // Text between CopyToClipboard and EndCopy goes to the
+                    // clipboard instead of being displayed (like iTerm2).
+                    let room = MAX_CAPTURE_BYTES.saturating_sub(capture.data.len());
+                    let take = room.min(i - start);
+                    capture.data.extend_from_slice(&data[start..start + take]);
+                } else {
+                    bytes.extend_from_slice(&data[start..i]);
+                }
                 continue;
             }
             // ESC at the very end of the chunk: wait for the next byte.
@@ -312,6 +343,40 @@ impl Iterm2Filter {
                 push_event(bytes, segments, Iterm2Event::ShellIntegrationVersion { version, shell });
             }
             b"ClearScrollback" => push_event(bytes, segments, Iterm2Event::ClearScrollback),
+            b"CopyToClipboard" => {
+                if let Some(capture) = self.capture.take() {
+                    let text = String::from_utf8_lossy(&capture.data).into_owned();
+                    push_event(
+                        bytes,
+                        segments,
+                        Iterm2Event::CopyCaptureComplete { name: capture.name, text },
+                    );
+                }
+                self.capture = Some(Capture {
+                    name: String::from_utf8_lossy(value).into_owned(),
+                    data: Vec::new(),
+                });
+            }
+            b"EndCopy" => {
+                if let Some(capture) = self.capture.take() {
+                    let text = String::from_utf8_lossy(&capture.data).into_owned();
+                    push_event(
+                        bytes,
+                        segments,
+                        Iterm2Event::CopyCaptureComplete { name: capture.name, text },
+                    );
+                }
+            }
+            b"AddAnnotation" | b"AddHiddenAnnotation" | b"AddNote" | b"AddHiddenNote" => {
+                let hidden = matches!(key, b"AddHiddenAnnotation" | b"AddHiddenNote");
+                if let Some((message, length, x, y)) = parse_annotation(value) {
+                    push_event(
+                        bytes,
+                        segments,
+                        Iterm2Event::AddAnnotation { message, length, x, y, hidden },
+                    );
+                }
+            }
             b"Copy" => {
                 // Format: `Copy=:base64`
                 let data = value.strip_prefix(b":").unwrap_or(value);
@@ -378,6 +443,27 @@ fn trim_ascii(bytes: &[u8]) -> &[u8] {
         .map(|i| i + 1)
         .unwrap_or(start);
     &bytes[start..end]
+}
+
+/// Parse the `AddAnnotation` value forms:
+/// `message`, `length | message`, `message | length | x | y`.
+fn parse_annotation(value: &[u8]) -> Option<(String, Option<usize>, Option<i64>, Option<i64>)> {
+    let text = String::from_utf8_lossy(value);
+    let parts: Vec<&str> = text.split('|').map(|p| p.trim()).collect();
+    match parts.len() {
+        1 => Some((parts[0].to_string(), None, None, None)),
+        2 => {
+            let length = parts[0].parse::<usize>().ok();
+            Some((parts[1].to_string(), length, None, None))
+        }
+        4 => {
+            let length = parts[1].parse::<usize>().ok();
+            let x = parts[2].parse::<i64>().ok();
+            let y = parts[3].parse::<i64>().ok();
+            Some((parts[0].to_string(), length, x, y))
+        }
+        _ => None,
+    }
 }
 
 fn parse_osc133(rest: &[u8]) -> Option<PromptKind> {
@@ -555,4 +641,89 @@ mod tests {
             }]
         );
     }
+    #[test]
+    fn copy_to_clipboard_captures_text_without_displaying_it() {
+        let mut f = Iterm2Filter::new();
+        let out = run(
+            &mut f,
+            &[
+                b"before\x1b]1337;CopyToClipboard=\x07hello\r\n",
+                b"world\x1b]1337;EndCopy\x07after",
+            ],
+        );
+        assert_eq!(out, b"beforeafter");
+        assert_eq!(
+            f.events,
+            vec![Iterm2Event::CopyCaptureComplete {
+                name: String::new(),
+                text: "hello\r\nworld".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn copy_to_clipboard_handles_split_chunks_and_st_terminator() {
+        let mut f = Iterm2Filter::new();
+        let out = run(
+            &mut f,
+            &[
+                b"\x1b]1337;CopyToClipboard=c\x1b\\data ",
+                b"part\x1b]1337;End",
+                b"Copy\x1b\\tail",
+            ],
+        );
+        assert_eq!(out, b"tail");
+        assert_eq!(
+            f.events,
+            vec![Iterm2Event::CopyCaptureComplete { name: "c".into(), text: "data part".into() }]
+        );
+    }
+
+    #[test]
+    fn parses_annotations_in_all_forms() {
+        let mut f = Iterm2Filter::new();
+        let _ = run(
+            &mut f,
+            &[
+                b"\x1b]1337;AddAnnotation=hello world\x07",
+                b"\x1b]1337;AddAnnotation=12 | two-part\x07",
+                b"\x1b]1337;AddHiddenAnnotation=hidden msg | 5 | 3 | 4\x07",
+                b"\x1b]1337;AddNote=legacy\x07",
+            ],
+        );
+        assert_eq!(
+            f.events,
+            vec![
+                Iterm2Event::AddAnnotation {
+                    message: "hello world".into(),
+                    length: None,
+                    x: None,
+                    y: None,
+                    hidden: false,
+                },
+                Iterm2Event::AddAnnotation {
+                    message: "two-part".into(),
+                    length: Some(12),
+                    x: None,
+                    y: None,
+                    hidden: false,
+                },
+                Iterm2Event::AddAnnotation {
+                    message: "hidden msg".into(),
+                    length: Some(5),
+                    x: Some(3),
+                    y: Some(4),
+                    hidden: true,
+                },
+                Iterm2Event::AddAnnotation {
+                    message: "legacy".into(),
+                    length: None,
+                    x: None,
+                    y: None,
+                    hidden: false,
+                },
+            ]
+        );
+    }
+
 }

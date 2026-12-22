@@ -6,7 +6,7 @@ use std::sync::Arc;
 use gpui::{
     App, BorderStyle, Bounds, Corners, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight,
     Hsla, Pixels, Point, RenderImage, SharedString, StrikethroughStyle, TextAlign, TextRun,
-    UnderlineStyle, Window, fill, outline, point, px, rgb, size,
+    UnderlineStyle, Window, fill, outline, point, px, quad, rgb, size,
 };
 use rio_vt::ansi::CursorShape;
 use rio_vt::ansi::graphics::{
@@ -236,6 +236,7 @@ pub fn paint_terminal(
     fallbacks: &FontFallbacks,
     preedit: Option<&str>,
     search: Option<SearchOverlay<'_>>,
+    hovered_annotation: Option<usize>,
     focused: bool,
     window: &mut Window,
     cx: &mut App,
@@ -604,6 +605,84 @@ pub fn paint_terminal(
             _ => {
                 window.paint_quad(outline(b, color, BorderStyle::default()));
             }
+        }
+    }
+
+    // iTerm2 annotations: markers in the right gutter and a popup for the
+    // open (AddAnnotation) or hovered one.
+    let visible_bottom = visible_top + visible_rows as i64;
+    let mut active_annotation: Option<usize> = None;
+    for (idx, ann) in session.annotations.iter().enumerate() {
+        if ann.abs_line < visible_top || ann.abs_line >= visible_bottom {
+            continue;
+        }
+        let row = (ann.abs_line - visible_top) as usize;
+        let mut color = hsla(theme.mark_command);
+        if ann.hidden {
+            color.a = 0.6;
+        }
+        let marker_rect = Bounds::new(
+            point(bounds.right() - px(16.0), origin.y + px(row as f32 * cell_h + 2.0)),
+            size(px(6.0), px((cell_h - 4.0).max(4.0))),
+        );
+        window.paint_quad(fill(marker_rect, color));
+        // Underline the annotated cell range.
+        let start_col = ann.col.min(session.cols.saturating_sub(1));
+        let end_col = (ann.col + ann.length).min(session.cols).max(start_col + 1);
+        let underline = Bounds::new(
+            point(
+                origin.x + px(start_col as f32 * cell_w),
+                origin.y + px(row as f32 * cell_h + (cell_h - 2.0).max(0.0)),
+            ),
+            size(px((end_col - start_col) as f32 * cell_w), px(2.0)),
+        );
+        window.paint_quad(fill(underline, color));
+        if hovered_annotation == Some(idx) || session.open_annotation == Some(idx) {
+            active_annotation = Some(idx);
+        }
+    }
+    if let Some(idx) = active_annotation {
+        if let Some(ann) = session.annotations.get(idx) {
+            let row = (ann.abs_line - visible_top) as usize;
+            let message: String = ann.message.chars().take(80).collect();
+            let style = RunStyle {
+                bold: false,
+                italic: false,
+                color: hsla(theme.foreground),
+                underline: None,
+                strikethrough: false,
+            };
+            let run = style.make_run(message.len(), font_family, fallbacks);
+            let shaped = window.text_system().shape_line(
+                message.into(),
+                metrics.font_size,
+                &[run],
+                None,
+            );
+            let width = (f32::from(shaped.width()) + 20.0)
+                .min((f32::from(bounds.size.width) - 24.0).max(40.0));
+            let height = px(cell_h + 14.0);
+            let x = (bounds.right() - px(22.0) - px(width)).max(bounds.left() + px(8.0));
+            let y = (origin.y + px(row as f32 * cell_h))
+                .min(bounds.bottom() - height - px(6.0))
+                .max(bounds.top() + px(6.0));
+            let rect = Bounds::new(point(x, y), size(px(width), height));
+            window.paint_quad(quad(
+                rect,
+                px(6.0),
+                hsla(theme.tab_bar_background),
+                px(1.0),
+                hsla(theme.mark_command),
+                BorderStyle::default(),
+            ));
+            let _ = shaped.paint(
+                point(x + px(10.0), y + px(7.0)),
+                metrics.height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
     }
 
