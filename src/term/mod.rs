@@ -185,6 +185,27 @@ fn spawn_pty(opts: &SpawnOptions) -> anyhow::Result<PtyParts> {
 
     // Advertise iTerm2 compatibility so iTerm2-aware tools and shell
     // integration scripts take their iTerm2 paths.
+    // Do not leak a parent herdr/tmux multiplexer environment into the
+    // spawned shell: programs like `herdr` refuse to start nested, and a
+    // stale SSH_AUTH_SOCK would point at the outer multiplexer's agent.
+    for key in [
+        "HERDR_ENV",
+        "HERDR_PANE_ID",
+        "HERDR_SESSION",
+        "HERDR_SOCKET_PATH",
+        "HERDR_TAB_ID",
+        "HERDR_WORKSPACE_ID",
+        "HERDR_BIN_PATH",
+        "HERDR_CONFIG_PATH",
+    ] {
+        cmd.env_remove(key);
+    }
+    if std::env::var("SSH_AUTH_SOCK")
+        .ok()
+        .is_some_and(|value| value.contains("herdr"))
+    {
+        cmd.env_remove("SSH_AUTH_SOCK");
+    }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "iTerm.app");
