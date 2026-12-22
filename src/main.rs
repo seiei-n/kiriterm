@@ -1,0 +1,167 @@
+mod app;
+mod config;
+mod iterm2;
+mod shell_integration;
+mod term;
+mod theme;
+
+use std::path::PathBuf;
+
+use gpui::prelude::*;
+use gpui::*;
+
+use app::{AppView, CliOptions};
+
+actions!(
+    gpterm,
+    [
+        NewTab,
+        CloseTab,
+        Copy,
+        Paste,
+        ClearBuffer,
+        IncreaseFontSize,
+        DecreaseFontSize,
+        ResetFontSize,
+        PreviousTab,
+        NextTab,
+        Quit,
+    ]
+);
+
+fn print_help() {
+    println!(
+        "gpterm {} — an iTerm2-compatible terminal emulator built with GPUI
+
+USAGE:
+    gpterm [OPTIONS] [-- COMMAND [ARGS...]]
+
+OPTIONS:
+    --theme <NAME|PATH>         Theme name (iterm2-dark) or a path to an
+                                iTerm2 .itermcolors color preset
+    --font-family <NAME>        Monospace font family (default: Menlo)
+    --font-size <PX>            Font size in pixels (default: 13)
+    -d, --working-directory <DIR>  Start directory
+    -e, --command <CMD> [ARGS...]  Run a command instead of the login shell
+    -h, --help                  Show this help
+    -V, --version               Show version
+
+CONFIG:
+    ~/.config/gpterm/config.toml
+
+KEY BINDINGS (iTerm2-style defaults):
+    Cmd+T / Cmd+W               New tab / close tab
+    Cmd+Shift+[ / ]             Previous / next tab
+    Cmd+1..9                    Select tab
+    Cmd+C / Cmd+V               Copy / paste (bracketed paste aware)
+    Cmd+K                       Clear buffer
+    Cmd+= / Cmd+- / Cmd+0       Font bigger / smaller / reset
+    Cmd+Up / Cmd+Down           Jump to previous / next prompt mark
+    Cmd+Left / Cmd+Right        Beginning / end of line (Ctrl-A / Ctrl-E)
+    Cmd+Backspace               Kill to line start (Ctrl-U)
+    Option as Meta (ESC prefix), Option+Left/Right = Esc b/f, Option+Delete = Ctrl-W
+
+ITERM2 COMPATIBILITY:
+    OSC 1337 inline images (File=, MultipartFile/FilePart/FileEnd), SetMark,
+    CurrentDir, RemoteHost, SetUserVar, ShellIntegrationVersion,
+    ClearScrollback, Copy, Badge, RequestAttention, HighlightCursorLine,
+    CursorShape, Capabilities (feature reporting); OSC 133 shell integration
+    marks (A/B/C/D) with prompt navigation and exit status; .itermcolors
+    import; OSC 52 clipboard; Sixel and Kitty graphics; iTerm2 default keys.
+
+VERSION: {}",
+        env!("CARGO_PKG_VERSION"),
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn main() {
+    let mut cli = CliOptions::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return;
+            }
+            "-V" | "--version" => {
+                println!("gpterm {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--theme" => {
+                cli.theme = args.next();
+            }
+            "--font-family" => {
+                cli.font_family = args.next();
+            }
+            "--font-size" => {
+                cli.font_size = args.next().and_then(|s| s.parse::<f32>().ok());
+            }
+            "-d" | "--working-directory" | "--cwd" => {
+                cli.cwd = args.next().map(PathBuf::from);
+            }
+            "-e" | "--command" | "--" => {
+                let command: Vec<String> = args.collect();
+                if !command.is_empty() {
+                    cli.command = Some(command);
+                }
+                break;
+            }
+            other => {
+                eprintln!("gpterm: unknown argument '{other}'\n");
+                print_help();
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let app = gpui_platform::application();
+    app.run(move |cx| {
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        app::bind_keys(cx);
+        cx.set_menus([
+            Menu::new("gpterm").items([MenuItem::action("Quit gpterm", Quit)]),
+            Menu::new("Shell").items([
+                MenuItem::action("New Tab", NewTab),
+                MenuItem::action("Close Tab", CloseTab),
+                MenuItem::separator(),
+                MenuItem::action("Clear Buffer", ClearBuffer),
+            ]),
+            Menu::new("Edit").items([
+                MenuItem::action("Copy", Copy),
+                MenuItem::action("Paste", Paste),
+            ]),
+            Menu::new("View").items([
+                MenuItem::action("Increase Font Size", IncreaseFontSize),
+                MenuItem::action("Decrease Font Size", DecreaseFontSize),
+                MenuItem::action("Reset Font Size", ResetFontSize),
+            ]),
+        ]);
+
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(1000.0), px(680.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("gpterm".into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            ..Default::default()
+        };
+        let cli = cli.clone();
+        cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| AppView::new(cli, window, cx));
+            view.update(cx, |view, cx| view.start(window, cx));
+            view
+        })
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}

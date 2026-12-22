@@ -1,0 +1,983 @@
+//! PTY-backed terminal session: VT state, iTerm2 protocol state, I/O and input.
+
+pub mod input;
+pub mod render;
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use gpui::{
+    Bounds, ClipboardItem, Context, Font, FontFeatures, FontStyle, FontWeight, Modifiers,
+    MouseButton, Pixels, Point, RenderImage, SharedString, Window, px,
+};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use rio_vt::ansi::{ClearMode, CursorShape};
+use rio_vt::performer::handler::Handler;
+use rio_vt::config::colors::ColorRgb;
+use rio_vt::crosswords::grid::Scroll;
+use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
+use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
+use rio_vt::event::{EventListener, RioEvent, WindowId};
+use rio_vt::performer::handler::Processor;
+use rio_vt::selection::{Selection, SelectionType};
+
+use crate::iterm2::{CAPABILITIES, Iterm2Event, Iterm2Filter, PromptKind, Segment};
+use crate::theme::Theme;
+
+#[derive(Clone, Copy, Debug)]
+pub struct CellMetrics {
+    pub width: Pixels,
+    pub height: Pixels,
+    pub font_size: Pixels,
+}
+
+/// Measure the monospace cell box for a font.
+pub fn compute_cell_metrics(
+    window: &Window,
+    font_family: &SharedString,
+    font_size: Pixels,
+    line_height_ratio: f32,
+) -> CellMetrics {
+    let font = Font {
+        family: font_family.clone(),
+        weight: FontWeight::NORMAL,
+        style: FontStyle::Normal,
+        features: FontFeatures::default(),
+        fallbacks: None,
+    };
+    let fid = window.text_system().resolve_font(&font);
+    let width = window
+        .text_system()
+        .advance(fid, font_size, 'm')
+        .map(|s| s.width)
+        .unwrap_or_else(|_| px(f32::from(font_size) * 0.6));
+    let height = px((f32::from(font_size) * line_height_ratio).round());
+    CellMetrics { width, height, font_size }
+}
+
+/// Collects terminal events emitted by the VT engine.
+#[derive(Clone)]
+pub struct Listener {
+    events: Arc<Mutex<Vec<RioEvent>>>,
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: RioEvent, _window: WindowId) {
+        if let Ok(mut queue) = self.events.lock() {
+            queue.push(event);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkKind {
+    /// Shell prompt start (`OSC 133;A`).
+    Prompt,
+    /// Command output start (`OSC 133;C`).
+    Command,
+    /// User mark (`OSC 1337;SetMark`).
+    User,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    /// Absolute line index in the scrollback ring (`lines_evicted + history + line`).
+    pub abs_line: i64,
+    pub kind: MarkKind,
+}
+
+/// Everything needed to start a shell session.
+#[derive(Clone, Debug)]
+pub struct SpawnOptions {
+    pub shell: Option<String>,
+    pub command: Option<Vec<String>>,
+    pub cwd: Option<PathBuf>,
+    pub cols: usize,
+    pub rows: usize,
+    pub cell_width: f32,
+    pub cell_height: f32,
+    pub scrollback: usize,
+    /// Extra environment variables (used for zsh shell-integration bootstrap).
+    pub env: Vec<(String, String)>,
+    pub theme: Theme,
+}
+
+struct PtyParts {
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
+}
+
+fn spawn_pty(opts: &SpawnOptions) -> anyhow::Result<PtyParts> {
+    let pty_system = native_pty_system();
+    let rows = opts.rows.max(1) as u16;
+    let cols = opts.cols.max(2) as u16;
+    let pair = pty_system.openpty(PtySize {
+        rows,
+        cols,
+        pixel_width: (cols as f32 * opts.cell_width).round() as u16,
+        pixel_height: (rows as f32 * opts.cell_height).round() as u16,
+    })?;
+
+    let mut cmd = if let Some(argv) = &opts.command {
+        if argv.is_empty() {
+            anyhow::bail!("empty command");
+        }
+        let mut c = CommandBuilder::new(&argv[0]);
+        for arg in &argv[1..] {
+            c.arg(arg);
+        }
+        c
+    } else {
+        let shell = opts
+            .shell
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "/bin/zsh".into());
+        let mut c = CommandBuilder::new(&shell);
+        let name = std::path::Path::new(&shell)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if matches!(name.as_str(), "zsh" | "bash" | "fish" | "sh" | "ksh" | "tcsh") {
+            c.arg("-l");
+        }
+        c
+    };
+
+    // Advertise iTerm2 compatibility so iTerm2-aware tools and shell
+    // integration scripts take their iTerm2 paths.
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("TERM_PROGRAM", "iTerm.app");
+    cmd.env("TERM_PROGRAM_VERSION", "3.5.14");
+    cmd.env("LC_TERMINAL", "iTerm2");
+    cmd.env("LC_TERMINAL_VERSION", "3.5.14");
+    cmd.env("TERM_FEATURES", CAPABILITIES);
+    cmd.env("ITERM_SESSION_ID", format!("w0t0p0:{:08X}-0000-4000-8000-000000000000", std::process::id()));
+    for (k, v) in &opts.env {
+        cmd.env(k, v);
+    }
+    if let Some(cwd) = &opts.cwd {
+        if cwd.is_dir() {
+            cmd.cwd(cwd);
+        }
+    }
+
+    let child = pair.slave.spawn_command(cmd)?;
+    drop(pair.slave);
+    let reader = pair.master.try_clone_reader()?;
+    let writer = pair.master.take_writer()?;
+    Ok(PtyParts { master: pair.master, child, reader, writer })
+}
+
+pub struct TerminalSession {
+    pub term: Crosswords<Listener>,
+    processor: Processor,
+    filter: Iterm2Filter,
+    listener: Listener,
+    master: Option<Box<dyn MasterPty + Send>>,
+    child: Option<Box<dyn Child + Send + Sync>>,
+    writer_tx: Option<flume::Sender<Vec<u8>>>,
+
+    pub title: String,
+    pub cwd: Option<PathBuf>,
+    pub remote_host: Option<(Option<String>, String)>,
+    pub user_vars: HashMap<String, String>,
+    pub shell_integration: Option<(String, Option<String>)>,
+    pub badge: Option<String>,
+    pub highlight_cursor_line: bool,
+    pub cursor_shape_override: Option<CursorShape>,
+    pub marks: Vec<Mark>,
+    pub last_exit_code: Option<i32>,
+    pub images: HashMap<u64, Arc<RenderImage>>,
+    pub cols: usize,
+    pub rows: usize,
+    pub cell_width: f32,
+    pub cell_height: f32,
+    pub exited: bool,
+    pub error: Option<String>,
+    pub bell_count: u64,
+    pub attention: bool,
+    pub theme: Theme,
+}
+
+impl TerminalSession {
+    pub fn new(opts: &SpawnOptions, cx: &mut Context<Self>) -> Self {
+        let cols = opts.cols.max(2);
+        let rows = opts.rows.max(1);
+        let cell_width = opts.cell_width.max(1.0);
+        let cell_height = opts.cell_height.max(1.0);
+        let listener = Listener { events: Arc::new(Mutex::new(Vec::new())) };
+        let size = make_size(cols, rows, cell_width, cell_height);
+        let term = Crosswords::new(
+            size,
+            CursorShape::Block,
+            listener.clone(),
+            WindowId::from(0),
+            0,
+            opts.scrollback.max(100),
+        );
+
+        let mut session = Self {
+            term,
+            processor: Processor::default(),
+            filter: Iterm2Filter::new(),
+            listener,
+            master: None,
+            child: None,
+            writer_tx: None,
+            title: String::new(),
+            cwd: opts.cwd.clone(),
+            remote_host: None,
+            user_vars: HashMap::new(),
+            shell_integration: None,
+            badge: None,
+            highlight_cursor_line: false,
+            cursor_shape_override: None,
+            marks: Vec::new(),
+            last_exit_code: None,
+            images: HashMap::new(),
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+            exited: false,
+            error: None,
+            bell_count: 0,
+            attention: false,
+            theme: opts.theme.clone(),
+        };
+
+        match spawn_pty(opts) {
+            Ok(parts) => {
+                session.master = Some(parts.master);
+                session.child = Some(parts.child);
+                let (write_tx, write_rx) = flume::unbounded::<Vec<u8>>();
+                session.writer_tx = Some(write_tx);
+                let mut writer = parts.writer;
+                std::thread::spawn(move || {
+                    while let Ok(bytes) = write_rx.recv() {
+                        if writer.write_all(&bytes).is_err() {
+                            break;
+                        }
+                        let _ = writer.flush();
+                    }
+                });
+
+                let (read_tx, read_rx) = flume::unbounded::<Vec<u8>>();
+                let mut reader = parts.reader;
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 32 * 1024];
+                    loop {
+                        match reader.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if read_tx.send(buf[..n].to_vec()).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                cx.spawn(async move |this, cx| {
+                    while let Ok(chunk) = read_rx.recv_async().await {
+                        let updated = this.update(cx, |session, cx| {
+                            session.feed(&chunk, cx);
+                            cx.notify();
+                        });
+                        if updated.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = this.update(cx, |session, cx| {
+                        session.on_pty_closed();
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                session.error = Some(format!("failed to start shell: {err:#}"));
+                session.exited = true;
+            }
+        }
+
+        session
+    }
+
+    // ------------------------------------------------------------------
+    // I/O
+    // ------------------------------------------------------------------
+
+    pub fn write_bytes(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(tx) = &self.writer_tx {
+            let _ = tx.send(bytes.to_vec());
+        }
+    }
+
+    /// Feed raw PTY output through the iTerm2 filter and VT parser.
+    pub fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let segments = self.filter.feed_segments(bytes);
+        for segment in segments {
+            match segment {
+                Segment::Bytes(out) => {
+                    if !out.is_empty() {
+                        self.processor.advance(&mut self.term, &out);
+                    }
+                }
+                Segment::Event(event) => self.handle_iterm2_event(event, cx),
+            }
+        }
+        self.handle_rio_events(cx);
+        self.term.damage_event_in_flight = false;
+        self.trim_marks();
+    }
+
+    fn on_pty_closed(&mut self) {
+        self.exited = true;
+        if let Some(child) = &mut self.child {
+            let _ = child.try_wait();
+        }
+    }
+
+    fn trim_marks(&mut self) {
+        let min_abs = self.term.lines_evicted() as i64;
+        if self.marks.first().is_some_and(|m| m.abs_line < min_abs) {
+            self.marks.retain(|m| m.abs_line >= min_abs);
+        }
+    }
+
+    fn current_abs_line(&self) -> i64 {
+        let base = self.term.lines_evicted() as i64 + self.term.history_size() as i64;
+        base + self.term.cursor().pos.row.0 as i64
+    }
+
+    fn push_mark(&mut self, kind: MarkKind) {
+        let abs_line = self.current_abs_line();
+        if let Some(last) = self.marks.last_mut() {
+            if last.abs_line == abs_line && last.kind == kind {
+                return;
+            }
+        }
+        self.marks.push(Mark { abs_line, kind });
+        self.marks.sort_by_key(|m| m.abs_line);
+    }
+
+    fn handle_iterm2_event(&mut self, event: Iterm2Event, cx: &mut Context<Self>) {
+        match event {
+            Iterm2Event::SetMark => self.push_mark(MarkKind::User),
+            Iterm2Event::CurrentDir(dir) => self.cwd = Some(PathBuf::from(dir)),
+            Iterm2Event::RemoteHost { user, host } => self.remote_host = Some((user, host)),
+            Iterm2Event::SetUserVar { name, value } => {
+                self.user_vars.insert(name, value);
+            }
+            Iterm2Event::ShellIntegrationVersion { version, shell } => {
+                self.shell_integration = Some((version, shell));
+            }
+            Iterm2Event::ClearScrollback => {
+                self.term.clear_saved_history();
+                self.trim_marks();
+            }
+            Iterm2Event::Copy(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            Iterm2Event::RequestAttention(_) => self.attention = true,
+            Iterm2Event::Badge(text) => {
+                self.badge = if text.is_empty() { None } else { Some(text) };
+            }
+            Iterm2Event::HighlightCursorLine(on) => self.highlight_cursor_line = on,
+            Iterm2Event::CursorShape(shape) => {
+                self.cursor_shape_override = match shape {
+                    0 => Some(CursorShape::Block),
+                    1 => Some(CursorShape::Beam),
+                    2 => Some(CursorShape::Underline),
+                    _ => None,
+                };
+            }
+            Iterm2Event::Capabilities => {
+                let reply = format!("\x1b]1337;Capabilities={CAPABILITIES}\x1b\\");
+                self.write_bytes(reply.as_bytes());
+            }
+            Iterm2Event::Prompt(kind) => match kind {
+                PromptKind::PromptStart => self.push_mark(MarkKind::Prompt),
+                PromptKind::CommandStart => self.push_mark(MarkKind::Command),
+                PromptKind::CommandEnd(code) => {
+                    if code.is_some() {
+                        self.last_exit_code = code;
+                    }
+                }
+                PromptKind::PromptEnd => {}
+            },
+            Iterm2Event::DesktopNotification { title, body } => {
+                log::info!("desktop notification: {title} {body}");
+            }
+        }
+    }
+
+    fn handle_rio_events(&mut self, cx: &mut Context<Self>) {
+        let events: Vec<RioEvent> = {
+            let mut queue = match self.listener.events.lock() {
+                Ok(q) => q,
+                Err(_) => return,
+            };
+            std::mem::take(&mut *queue)
+        };
+        for event in events {
+            match event {
+                RioEvent::Title(_, title) => self.title = title,
+                RioEvent::ResetTitle => self.title.clear(),
+                RioEvent::PtyWrite(_, text) => self.write_bytes(text.as_bytes()),
+                RioEvent::ClipboardStore(_, text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                RioEvent::ClipboardLoad(_, _, formatter) => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let reply = formatter(&text);
+                        self.write_bytes(reply.as_bytes());
+                    }
+                }
+                RioEvent::ColorRequest(_, index, formatter) => {
+                    let rgb = self.resolve_color_request(index);
+                    let reply = formatter(rgb);
+                    self.write_bytes(reply.as_bytes());
+                }
+                RioEvent::TextAreaSizeRequest(_, formatter) => {
+                    let size = rio_vt::event::WindowSize {
+                        rows: self.rows as u16,
+                        cols: self.cols as u16,
+                        width: (self.cols as f32 * self.cell_width).round() as u16,
+                        height: (self.rows as f32 * self.cell_height).round() as u16,
+                    };
+                    let reply = formatter(size);
+                    self.write_bytes(reply.as_bytes());
+                }
+                RioEvent::CurrentDirectoryChanged(_) => {
+                    self.cwd = self.term.current_directory.clone();
+                }
+                RioEvent::CommandFinished { exit_status, .. } => {
+                    if exit_status.is_some() {
+                        self.last_exit_code = exit_status;
+                    }
+                }
+                RioEvent::UpdateGraphics { queues, .. } => {
+                    for key in queues.remove_queue {
+                        self.images.remove(&key);
+                    }
+                    for data in queues.pending {
+                        let key = (1u64 << 32) + data.id.get();
+                        match graphic_to_render_image(data.width, data.height, &data.pixels) {
+                            Some(image) => {
+                                self.images.insert(key, image);
+                            }
+                            None => {
+                                self.images.remove(&key);
+                            }
+                        }
+                    }
+                    for (id, data) in queues.pending_images {
+                        let key = u64::from(id);
+                        match graphic_to_render_image(data.width, data.height, &data.pixels) {
+                            Some(image) => {
+                                self.images.insert(key, image);
+                            }
+                            None => {
+                                self.images.remove(&key);
+                            }
+                        }
+                    }
+                }
+                RioEvent::Bell(_) => {
+                    self.bell_count += 1;
+                }
+                RioEvent::ChildExited(_, _) => {
+                    self.exited = true;
+                }
+                RioEvent::DesktopNotification { title, body } => {
+                    log::info!("desktop notification: {title} {body}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn resolve_color_request(&self, index: usize) -> ColorRgb {
+        let overrides = self.term.colors();
+        if let Some(arr) = overrides[index] {
+            return ColorRgb::from_color_arr(arr);
+        }
+        let theme = &self.theme;
+        let rgb = match index {
+            0..=15 => theme.ansi(index),
+            256 => theme.foreground,
+            257 => theme.background,
+            258 => theme.cursor,
+            _ => theme.foreground,
+        };
+        ColorRgb { r: rgb.r, g: rgb.g, b: rgb.b }
+    }
+
+    // ------------------------------------------------------------------
+    // Geometry
+    // ------------------------------------------------------------------
+
+    pub fn resize(&mut self, cols: usize, rows: usize, cell_w: f32, cell_h: f32) {
+        let cols = cols.max(2);
+        let rows = rows.max(1);
+        let cell_w = cell_w.max(1.0);
+        let cell_h = cell_h.max(1.0);
+        if cols == self.cols
+            && rows == self.rows
+            && (cell_w - self.cell_width).abs() < 0.01
+            && (cell_h - self.cell_height).abs() < 0.01
+        {
+            return;
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.cell_width = cell_w;
+        self.cell_height = cell_h;
+        self.term.resize(make_size(cols, rows, cell_w, cell_h));
+        if let Some(master) = &self.master {
+            let _ = master.resize(PtySize {
+                rows: rows as u16,
+                cols: cols as u16,
+                pixel_width: (cols as f32 * cell_w).round() as u16,
+                pixel_height: (rows as f32 * cell_h).round() as u16,
+            });
+        }
+        self.term.damage_event_in_flight = false;
+    }
+
+    // ------------------------------------------------------------------
+    // Input
+    // ------------------------------------------------------------------
+
+    pub fn handle_keystroke(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        is_held: bool,
+        options: input::InputOptions,
+    ) {
+        let bytes = input::keystroke_to_bytes(
+            keystroke,
+            is_held,
+            self.term.mode(),
+            self.term.keyboard_mode(),
+            options,
+        );
+        self.write_bytes(&bytes);
+    }
+
+    /// Forward a key-release event (only meaningful under the Kitty keyboard
+    /// protocol with REPORT_EVENT_TYPES enabled).
+    pub fn handle_key_up(&mut self, keystroke: &gpui::Keystroke) {
+        if let Some(bytes) =
+            input::key_up_to_bytes(keystroke, self.term.mode(), self.term.keyboard_mode())
+        {
+            self.write_bytes(&bytes);
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        let mode = self.term.mode();
+        if mode.contains(Mode::BRACKETED_PASTE) {
+            let mut bytes = Vec::with_capacity(text.len() + 16);
+            bytes.extend_from_slice(b"\x1b[200~");
+            // Strip embedded bracketed-paste terminators and control chars
+            // other than tab/CR/LF.
+            let filtered: String = text
+                .replace("\x1b[201~", "")
+                .chars()
+                .filter(|c| !c.is_control() || matches!(c, '\t' | '\r' | '\n'))
+                .collect();
+            bytes.extend_from_slice(filtered.as_bytes());
+            bytes.extend_from_slice(b"\x1b[201~");
+            self.write_bytes(&bytes);
+        } else {
+            let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+            self.write_bytes(normalized.as_bytes());
+        }
+    }
+
+    pub fn copy_selection(&self) -> Option<String> {
+        self.term.selection_to_string()
+    }
+
+    pub fn focus_changed(&mut self, focused: bool) {
+        if self.term.mode().contains(Mode::FOCUS_IN_OUT) {
+            self.write_bytes(if focused { b"\x1b[I" } else { b"\x1b[O" });
+        }
+    }
+
+    pub fn clear_scrollback(&mut self) {
+        self.term.clear_saved_history();
+        self.trim_marks();
+    }
+
+    pub fn jump_to_prompt(&mut self, forward: bool) -> bool {
+        let base = self.term.lines_evicted() as i64 + self.term.history_size() as i64;
+        let offset = self.term.display_offset() as i64;
+        let top_abs = base - offset;
+        let target = if forward {
+            self.marks
+                .iter()
+                .filter(|m| m.kind != MarkKind::Command && m.abs_line > top_abs)
+                .map(|m| m.abs_line)
+                .min()
+        } else {
+            self.marks
+                .iter()
+                .filter(|m| m.kind != MarkKind::Command && m.abs_line < top_abs)
+                .map(|m| m.abs_line)
+                .max()
+        };
+        if let Some(abs) = target {
+            let new_offset = (base - abs).clamp(0, self.term.history_size() as i64);
+            let delta = new_offset - offset;
+            if delta != 0 {
+                self.term.scroll_display(Scroll::Delta(delta as i32));
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return the hyperlink (OSC 8) or plain URL under a window-space point.
+    pub fn link_at(&self, pos: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<String> {
+        let (col, row) = self.screen_cell_at(pos, bounds);
+        let line = Line(row as i32 - self.term.display_offset() as i32);
+        if let Some(link) = self.term.cell_hyperlink(line, Column(col)) {
+            let uri = link.uri().to_string();
+            if !uri.is_empty() {
+                return Some(uri);
+            }
+        }
+        let rows = self.term.visible_rows();
+        let row_data = rows.get(row)?;
+        let text: String = row_data
+            .inner
+            .iter()
+            .take(self.cols)
+            .map(|sq| match sq.c() {
+                '\0' => ' ',
+                c => c,
+            })
+            .collect();
+        let re = regex::Regex::new(r#"(?:https?://|file://|mailto:)[^\s"'<>]+"#).ok()?;
+        for m in re.find_iter(&text) {
+            let start = text[..m.start()].chars().count();
+            let end = text[..m.end()].chars().count();
+            if col >= start && col < end {
+                let url = m
+                    .as_str()
+                    .trim_end_matches(|c| matches!(c, ')' | ']' | '}' | ',' | '.' | ';' | ':'));
+                return Some(url.to_string());
+            }
+        }
+        None
+    }
+
+    pub fn display_title(&self) -> String {
+        if !self.title.is_empty() {
+            return self.title.clone();
+        }
+        if let Some(cwd) = &self.cwd {
+            if let Some(name) = cwd.file_name() {
+                return name.to_string_lossy().into_owned();
+            }
+        }
+        "shell".into()
+    }
+
+    // ------------------------------------------------------------------
+    // Mouse
+    // ------------------------------------------------------------------
+
+    /// Convert a window-space position to (column, screen row), clamped to the grid.
+    fn screen_cell_at(&self, pos: Point<Pixels>, bounds: Bounds<Pixels>) -> (usize, usize) {
+        let x = f32::from(pos.x - bounds.origin.x);
+        let y = f32::from(pos.y - bounds.origin.y);
+        let col = ((x / self.cell_width).floor().max(0.0) as usize).min(self.cols.saturating_sub(1));
+        let row = ((y / self.cell_height).floor().max(0.0) as usize).min(self.rows.saturating_sub(1));
+        (col, row)
+    }
+
+    fn grid_pos_at(&self, pos: Point<Pixels>, bounds: Bounds<Pixels>) -> Pos {
+        let (col, row) = self.screen_cell_at(pos, bounds);
+        let line = row as i32 - self.term.display_offset() as i32;
+        Pos::new(Line(line), Column(col))
+    }
+
+    fn report_mouse(
+        &self,
+        btn: u8,
+        col: usize,
+        row: usize,
+        release: bool,
+        mode: Mode,
+        modifiers: &Modifiers,
+    ) {
+        let bytes = encode_mouse(btn, col, row, release, mode, modifiers);
+        self.write_bytes(&bytes);
+    }
+
+    pub fn mouse_down(
+        &mut self,
+        pos: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        button: MouseButton,
+        click_count: usize,
+        modifiers: Modifiers,
+    ) -> bool {
+        let mode = self.term.mode();
+        let (col, row) = self.screen_cell_at(pos, bounds);
+        if in_mouse_mode(mode) && !modifiers.shift {
+            if let Some(btn) = button_code(button) {
+                self.report_mouse(btn, col, row, false, mode, &modifiers);
+            }
+            return false;
+        }
+        let ty = if modifiers.control && modifiers.alt {
+            SelectionType::Block
+        } else {
+            match click_count {
+                2 => SelectionType::Semantic,
+                n if n >= 3 => SelectionType::Lines,
+                _ => SelectionType::Simple,
+            }
+        };
+        let point = self.grid_pos_at(pos, bounds);
+        self.term.selection = Some(Selection::new(ty, point, Side::Left));
+        true
+    }
+
+    pub fn mouse_drag(
+        &mut self,
+        pos: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        pressed_button: Option<MouseButton>,
+        modifiers: Modifiers,
+    ) -> bool {
+        let mode = self.term.mode();
+        if in_mouse_mode(mode) && !modifiers.shift {
+            if mode.intersects(Mode::MOUSE_DRAG | Mode::MOUSE_MOTION) {
+                if let Some(btn) = pressed_button.and_then(button_code) {
+                    let (col, row) = self.screen_cell_at(pos, bounds);
+                    self.report_mouse(btn | 32, col, row, false, mode, &modifiers);
+                }
+            }
+            return false;
+        }
+        if self.term.selection.is_some() {
+            let point = self.grid_pos_at(pos, bounds);
+            if let Some(selection) = self.term.selection.as_mut() {
+                selection.update(point, Side::Right);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn mouse_move(
+        &mut self,
+        pos: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        pressed_button: Option<MouseButton>,
+        modifiers: Modifiers,
+    ) -> bool {
+        let mode = self.term.mode();
+        if pressed_button.is_none() && mode.contains(Mode::MOUSE_MOTION) && !modifiers.shift {
+            let (col, row) = self.screen_cell_at(pos, bounds);
+            self.report_mouse(35, col, row, false, mode, &modifiers);
+        }
+        false
+    }
+
+    pub fn mouse_up(
+        &mut self,
+        pos: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        button: MouseButton,
+        modifiers: Modifiers,
+    ) -> bool {
+        let mode = self.term.mode();
+        if in_mouse_mode(mode) && !modifiers.shift {
+            if let Some(btn) = button_code(button) {
+                let (col, row) = self.screen_cell_at(pos, bounds);
+                self.report_mouse(btn, col, row, true, mode, &modifiers);
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Handle a scroll wheel event. `lines` is positive when scrolling up
+    /// (into scrollback / wheel up).
+    pub fn scroll(
+        &mut self,
+        pos: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        lines: i32,
+        modifiers: Modifiers,
+    ) -> bool {
+        if lines == 0 {
+            return false;
+        }
+        let mode = self.term.mode();
+        let (col, row) = self.screen_cell_at(pos, bounds);
+        if in_mouse_mode(mode) && !modifiers.shift {
+            let btn = if lines > 0 { 64 } else { 65 };
+            for _ in 0..lines.abs() {
+                self.report_mouse(btn, col, row, false, mode, &modifiers);
+            }
+            return false;
+        }
+        if mode.contains(Mode::ALT_SCREEN)
+            && mode.contains(Mode::ALTERNATE_SCROLL)
+            && !modifiers.shift
+        {
+            let app_cursor = mode.contains(Mode::APP_CURSOR);
+            let seq: &[u8] = match (lines > 0, app_cursor) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            let mut out = Vec::new();
+            for _ in 0..lines.abs() {
+                out.extend_from_slice(seq);
+            }
+            self.write_bytes(&out);
+            return false;
+        }
+        self.term.scroll_display(Scroll::Delta(lines));
+        true
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        // Closing the PTY master hangs up the shell; also make sure the
+        // child is gone if it ignored the hangup.
+        self.writer_tx = None;
+        self.master = None;
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn make_size(cols: usize, rows: usize, cell_w: f32, cell_h: f32) -> CrosswordsSize {
+    CrosswordsSize::new_with_dimensions(
+        cols,
+        rows,
+        (cols as f32 * cell_w).round() as u32,
+        (rows as f32 * cell_h).round() as u32,
+        cell_w.round().max(1.0) as u32,
+        cell_h.round().max(1.0) as u32,
+    )
+}
+
+/// Convert RGBA/RGB8 pixels from rio-vt into a GPUI image (which expects BGRA).
+fn graphic_to_render_image(width: usize, height: usize, pixels: &[u8]) -> Option<Arc<RenderImage>> {
+    let count = width.checked_mul(height)?;
+    if count == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    let bpp = pixels.len() / count;
+    if pixels.len() != count * bpp {
+        return None;
+    }
+    let mut bgra = Vec::with_capacity(count * 4);
+    match bpp {
+        4 => {
+            for p in pixels.chunks_exact(4) {
+                bgra.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+            }
+        }
+        3 => {
+            for p in pixels.chunks_exact(3) {
+                bgra.extend_from_slice(&[p[2], p[1], p[0], 255]);
+            }
+        }
+        _ => return None,
+    }
+    let buffer = image::RgbaImage::from_raw(width as u32, height as u32, bgra)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
+
+fn in_mouse_mode(mode: Mode) -> bool {
+    mode.intersects(Mode::MOUSE_REPORT_CLICK | Mode::MOUSE_DRAG | Mode::MOUSE_MOTION)
+}
+
+fn button_code(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(0),
+        MouseButton::Middle => Some(1),
+        MouseButton::Right => Some(2),
+        MouseButton::Navigate(_) => None,
+    }
+}
+
+fn modifier_bits(modifiers: &Modifiers) -> u8 {
+    let mut bits = 0;
+    if modifiers.shift {
+        bits |= 4;
+    }
+    if modifiers.alt {
+        bits |= 8;
+    }
+    if modifiers.control {
+        bits |= 16;
+    }
+    bits
+}
+
+fn encode_mouse(
+    btn: u8,
+    col: usize,
+    row: usize,
+    release: bool,
+    mode: Mode,
+    modifiers: &Modifiers,
+) -> Vec<u8> {
+    let btn = btn | modifier_bits(modifiers);
+    let col1 = col + 1;
+    let row1 = row + 1;
+    if mode.contains(Mode::SGR_MOUSE) {
+        let suffix = if release { 'm' } else { 'M' };
+        return format!("\x1b[<{btn};{col1};{row1}{suffix}").into_bytes();
+    }
+    let code = if release { 3 | modifier_bits(modifiers) } else { btn };
+    if mode.contains(Mode::UTF8_MOUSE) {
+        let mut out = vec![0x1b, b'[', b'M', code.saturating_add(32)];
+        let encode = |v: usize| -> [u8; 2] {
+            let v = v.min(2015);
+            [0xC0 | (v >> 6) as u8, 0x80 | (v & 0x3F) as u8]
+        };
+        out.extend_from_slice(&encode(col1));
+        out.extend_from_slice(&encode(row1));
+        out
+    } else {
+        let clamp = |v: usize| (v.min(222) as u8).saturating_add(32);
+        vec![0x1b, b'[', b'M', code.saturating_add(32), clamp(col1), clamp(row1)]
+    }
+}
+
+/// Clear the terminal screen and scrollback (used by Cmd+K).
+pub fn clear_buffer(session: &mut TerminalSession) {
+    Handler::clear_screen(&mut session.term, ClearMode::All);
+    session.clear_scrollback();
+    session.term.damage_event_in_flight = false;
+}

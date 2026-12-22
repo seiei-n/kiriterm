@@ -1,0 +1,171 @@
+# gpterm — iTerm2-compatible terminal emulator built with GPUI
+
+GPUI (Zed の UI フレームワーク) と [rio-vt](https://crates.io/crates/rio-vt) で作った、
+iTerm2 互換プロトコルに対応する macOS 向けターミナルエミュレータです。
+
+## 既存実装の調査結果（作る前に調べたこと）
+
+GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロトコルまで対応したものはありませんでした**。
+
+| プロジェクト | 内容 | iTerm2 互換 |
+|---|---|---|
+| [torneos/gpui-term](https://github.com/torneos/gpui-term) | GPUI ウィジェット。alacritty_terminal ベース。マウス・Kitty キーボード・SSH 対応 | OSC 1337 画像 / OSC 133 / `.itermcolors` / iTerm2 キーマップなし |
+| [zortax/gpui-terminal](https://github.com/zortax/gpui-terminal) | GPUI コンポーネント。alacritty_terminal ベース | 選択・スクロールバック未実装。iTerm2 拡張なし |
+| [timwuhaotian/kil](https://github.com/timwuhaotian/kil) | GPUI 製 macOS アプリ。セッション永続化が売り | iTerm2 の代替だが OSC 1337 等は非対応 |
+| [contember/okena](https://github.com/contember/okena) | GPUI Fast 製マルチプレクサ | alacritty_terminal ベース。iTerm2 拡張なし |
+| [danielss-dev/spectra](https://github.com/danielss-dev/spectra) | GPUI 製クロスプラットフォーム端末 | iTerm2 拡張なし |
+| Zed 内蔵ターミナル | GPUI + alacritty_terminal | アプリ内蔵で単体利用不可。iTerm2 拡張なし |
+
+そこで、iTerm2 の画像プロトコル (OSC 1337)・シェル統合マーク (OSC 133)・Sixel/Kitty グラフィックスを
+内蔵する `rio-vt` を VT エンジンに、描画と入力・タブ管理を GPUI で新規実装しました。
+
+## 機能
+
+### ターミナル
+- 24-bit トゥルーカラー / 256 色 / ANSI 16 色、bold・italic・underline・strikethrough・inverse・dim・hidden
+- 全角文字 (CJK)・絵文字・結合文字・ゼロ幅文字
+- **Nerd Font アイコンの自動フォールバック**（インストール済み Nerd Font を検出。Mono 版を優先）＋ 絵文字・CJK フォールバック
+- スクロールバック (デフォルト 10,000 行)、スクロールバック表示、スクロールバー
+- マウス選択（クリック / ダブルクリック単語 / トリプルクリック行 / Option+Ctrl ブロック選択）
+- マウスレポート (X10 / SGR / UTF-8、1000 / 1002 / 1003 / 1006)、オルタネートスクロール
+- クリップボード (Cmd+C / Cmd+V、ブラケットペースト、OSC 52)
+- Cmd+クリックで URL / OSC 8 ハイパーリンクを開く
+- タブ（新規・閉じる・切替・クリックで選択）、ウィンドウタイトル同期
+- 日本語 IME 入力（未確定文字列はカーソル位置に下線付きでインライン表示し、確定時に PTY へ送出）
+- フォーカスレポート (mode 1004)、Kitty キーボードプロトコル（CSI u / イベント種別 / 代替キー）、アプリカーソル / テンキーモード
+
+### iTerm2 互換
+| 機能 | 状態 |
+|---|---|
+| OSC 1337 インライン画像 `File=...` (PNG/JPEG/GIF/WebP/BMP) | ✅ グリッド配置・スクロール追従・リサイズ追従 |
+| OSC 1337 マルチパート転送 `MultipartFile=` / `FilePart=` / `FileEnd` | ✅ 結合して画像表示 |
+| OSC 1337 `SetMark` | ✅ 左端とスクロールバーのマーク表示、Cmd+Up/Down で移動 |
+| OSC 1337 `CurrentDir` | ✅ 作業ディレクトリ追跡・タブ名に反映 |
+| OSC 1337 `RemoteHost` / `SetUserVar` / `ShellIntegrationVersion` | ✅ 保持 |
+| OSC 1337 `ClearScrollback` | ✅ |
+| OSC 1337 `Copy=:base64` | ✅ クリップボードへコピー |
+| OSC 1337 `Badge=base64` | ✅ 右下にバッジ描画 |
+| OSC 1337 `RequestAttention` | ✅ フラグ記録 |
+| OSC 1337 `HighlightCursorLine=yes/no` | ✅ カーソル行ハイライト |
+| OSC 1337 `CursorShape=n` | ✅ ブロック / バー / 下線 |
+| OSC 1337 `Capabilities` (Feature Reporting) | ✅ `TERM_FEATURES` も設定 |
+| OSC 133 シェル統合 `A` / `B` / `C` / `D[;exit]` | ✅ プロンプトマーク・終了コード・プロンプトジャンプ |
+| OSC 9 / OSC 777 デスクトップ通知 | ✅ 受信（ログ出力） |
+| `.itermcolors` カラープリセット読み込み | ✅ `--theme path.itermcolors` または設定 |
+| iTerm2 デフォルトキーマップ | ✅ Option as Meta、Cmd+←/→ = Ctrl-A/E、Cmd+⌫ = Ctrl-U、Option+←/→ = Esc b/f、Option+⌫ = Ctrl-W |
+| OSC 8 ハイパーリンク | ✅ Cmd+クリックで開く |
+| Sixel / Kitty グラフィックス | ✅ rio-vt 経由で描画 |
+| iTerm2 公式シェル統合スクリプト | ✅ 出力する OSC 133 / 1337 を解釈 |
+
+### 未対応（今後の余地）
+- 検索 (Cmd+F)、分割ペイン、tmux 統合、プロファイル / ホットキーウィンドウ
+- カーソル点滅、選択時の自動コピー
+- `CopyToClipboard` / `EndCopy`、注釈 (`AddAnnotation`) などの表示系コマンド
+
+## ビルドと実行
+
+必要環境: macOS 14+ / Apple Silicon、Rust 1.100（`rust-toolchain.toml` で固定）、Xcode と Metal Toolchain
+（`xcodebuild -downloadComponent MetalToolchain`）。
+
+```sh
+cargo run                          # ログインシェルを起動
+cargo run -- --theme ~/Downloads/SolarizedDark.itermcolors
+cargo run -- --command /bin/bash script.sh
+cargo run -- -d ~/src              # 作業ディレクトリを指定
+
+cargo test                         # ユニットテスト (OSC パーサ / .itermcolors / キーエンコード等)
+scripts/bundle.sh release          # target/gpterm.app を生成 (ad-hoc 署名)
+open target/gpterm.app
+```
+
+### コマンドラインオプション
+```
+--theme <NAME|PATH>           テーマ名 (iterm2-dark) または .itermcolors ファイル
+--font-family <NAME>          等幅フォント (デフォルト: Menlo)
+--font-size <PX>              フォントサイズ (デフォルト: 13)
+-d, --working-directory <DIR> 開始ディレクトリ
+-e, --command <CMD> [ARGS...] シェルの代わりにコマンドを実行
+-h, --help / -V, --version
+```
+
+### 設定ファイル `~/.config/gpterm/config.toml`
+```toml
+font_family = "Menlo"            # 例: "FiraCode Nerd Font Mono"
+font_fallbacks = []              # Nerd Font は自動検出。追加のフォールバック
+font_size = 13.0
+line_height = 1.25
+theme = "iterm2-dark"            # または "~/Downloads/Foo.itermcolors"
+option_as_meta = true
+scrollback = 10000
+shell_integration = true
+shell = "/bin/zsh"
+cursor_blink = true
+default_directory = "~/src"
+padding = 8.0
+```
+
+## キーバインド
+| キー | 動作 |
+|---|---|
+| Cmd+T / Cmd+W | 新規タブ / タブを閉じる（最後のタブならウィンドウを閉じる） |
+| Cmd+Shift+[ / ] | 前 / 次のタブ |
+| Cmd+1..9 | タブ選択 |
+| Cmd+C / Cmd+V | コピー / ペースト（ブラケットペースト対応） |
+| Cmd+K | バッファ（画面 + スクロールバック）をクリア |
+| Cmd+= / Cmd+- / Cmd+0 | フォント拡大 / 縮小 / リセット |
+| Cmd+↑ / Cmd+↓ | 前 / 次のプロンプトマークへジャンプ |
+| Cmd+← / Cmd+→ | 行頭 / 行末へ (Ctrl-A / Ctrl-E) |
+| Cmd+⌫ | カーソルより前を行頭まで削除 (Ctrl-U) |
+| Option+← / Option+→ | 単語単位で移動 (Esc b / Esc f) |
+| Option+⌫ | 単語削除 (Ctrl-W) |
+| Shift+Enter | 改行を挿入 (ESC CR、Claude Code 等の TUI 向け) |
+| Ctrl+Tab / Ctrl+Shift+Tab | タブ切替 |
+
+## シェル統合
+- **zsh**: 起動時に自動で組み込み（`~/.config/gpterm/shell-integration/zsh-zdotdir/.zshenv` を `ZDOTDIR`
+  経由で読み込み、ユーザーの `.zshenv` / `.zprofile` / `.zshrc` はそのまま実行）。dotfiles は変更しません。
+- **bash**: `~/.config/gpterm/shell-integration/gpterm.bash` を `~/.bashrc` から `source`
+- **fish**: `~/.config/gpterm/shell-integration/gpterm.fish` を `config.fish` から `source`
+- iTerm2 公式の `iterm2_shell_integration.zsh` を source しても動作します。
+
+シェルには `TERM_PROGRAM=iTerm.app` / `LC_TERMINAL=iTerm2` / `TERM_FEATURES` を設定するため、
+iTerm2 を検出して動作を変えるツール（imgcat など）もそのまま動きます。
+
+## 構成
+```
+src/
+  main.rs             エントリポイント、CLI、アクション、メニュー
+  app.rs              ルートビュー（タブバー、キー処理、マウス、IME、アクション）
+  config.rs           設定ファイル
+  theme.rs            テーマと .itermcolors パーサ
+  iterm2.rs           OSC 1337 / OSC 133 / OSC 9 のストリーミングフィルタ（順序保持）
+  shell_integration.rs 組み込みシェル統合スクリプトのインストールと zsh ブートストラップ
+  term/
+    mod.rs            セッション（PTY、rio-vt、イベント処理、マウス、キー入力、画像）
+    input.rs          GPUI Keystroke → xterm / iTerm2 / Kitty キーエンコード
+    render.rs         GPUI 描画（セル、テキスト、カーソル、画像、マーク、スクロールバー）
+shell-integration/    zsh / bash / fish 用スクリプト
+scripts/bundle.sh     gpterm.app 生成
+```
+
+### 仕組みのポイント
+- **OSC 1337 フィルタ**: `rio-vt` は `OSC 1337;File=` 画像と `OSC 133` を解釈しますが、その他の
+  iTerm2 コマンドは捨ててしまいます。そこで VT パーサの手前にストリーミングフィルタを置き、
+  `SetMark` / `CurrentDir` 等をイベント化しつつ、`File=` だけを rio-vt に通します。
+  出力は「バイト列」と「イベント」の順序付きセグメントなので、プロンプトマークが同じ読み取りに
+  含まれるプロンプト文字列とずれることはありません。
+- **マーク位置**: `lines_evicted + history_size + line` の絶対行番号で管理し、スクロールバックの
+  リングバッファから溢れた行のマークは自動的に破棄します。
+- **画像**: `RioEvent::UpdateGraphics` で受け取った RGBA/RGB ピクセルを BGRA に変換して GPUI の
+  `RenderImage` にし、`atlas_overlay_geometry` でビューポート上の位置を毎フレーム計算します。
+- **描画**: 等幅 ASCII は連続セルをランにまとめて `shape_line` で一括シェーピングし、全角文字や
+  結合文字は自前の原点で描画して行がずれないようにしています。
+- **入力**: 印刷可能キーは `key_char`、修飾キー付きは xterm シーケンス、Kitty プロトコル有効時は
+  CSI u でエンコードします。
+
+## テスト
+`cargo test` で 26 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
+`.itermcolors` パース、設定パース、キーエンコード（iTerm2 キーマップ / Kitty プロトコル）、シェル統合スクリプトに加え、
+GPUI のテストウィンドウ上で実際にキー入力をシミュレートして PTY への入力・エコー・タブ操作・IME の未確定/確定・
+ブラケットペースト、特殊キー（Cmd+←/→、Option+←、Ctrl+Space、矢印、Shift+Tab、Backspace、UTF-8）の
+PTY 到達を検証する E2E テストを含みます。
