@@ -91,3 +91,98 @@ pub fn request_attention(kind: Attention) {
 pub fn send_notification(title: &str, body: &str) {
     imp::send_notification(title, body);
 }
+
+/// Open a local file (optionally at `line` and `col`) in the user's preferred
+/// code editor, falling back to `zed` / `cursor` / `code` / macOS `open`.
+pub fn open_file_in_editor(
+    path: &std::path::Path,
+    line: Option<usize>,
+    col: Option<usize>,
+    configured_editor: Option<&str>,
+) {
+    if cfg!(test) {
+        return;
+    }
+    let path = path.to_path_buf();
+    let editor = configured_editor
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| std::env::var("VISUAL").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()));
+
+    std::thread::spawn(move || {
+        let candidate = editor.or_else(|| {
+            ["zed", "cursor", "code", "windsurf", "subl"]
+                .into_iter()
+                .find(|bin| which_exists(bin))
+                .map(str::to_string)
+        });
+        let target_with_pos = match (line, col) {
+            (Some(l), Some(c)) => format!("{}:{l}:{c}", path.display()),
+            (Some(l), None) => format!("{}:{l}", path.display()),
+            _ => path.display().to_string(),
+        };
+
+        if let Some(cmd_str) = candidate {
+            let mut parts = cmd_str.split_whitespace();
+            if let Some(bin) = parts.next() {
+                let extra: Vec<&str> = parts.collect();
+                let base = std::path::Path::new(bin)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(bin)
+                    .to_ascii_lowercase();
+                let mut cmd = std::process::Command::new(bin);
+                for arg in extra {
+                    cmd.arg(arg);
+                }
+                match base.as_str() {
+                    "code" | "cursor" | "windsurf" | "codium" => {
+                        cmd.arg("--goto").arg(&target_with_pos);
+                    }
+                    "zed" | "subl" | "helix" | "hx" => {
+                        cmd.arg(&target_with_pos);
+                    }
+                    _ => {
+                        if let Some(l) = line {
+                            cmd.arg(format!("+{l}"));
+                        }
+                        cmd.arg(&path);
+                    }
+                }
+                if cmd
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+        }
+        // Fallback: macOS default application for the file.
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    });
+}
+
+fn which_exists(bin: &str) -> bool {
+    let paths = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&paths) {
+        if dir.join(bin).is_file() {
+            return true;
+        }
+    }
+    for common in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        if std::path::Path::new(common).join(bin).is_file() {
+            return true;
+        }
+    }
+    false
+}

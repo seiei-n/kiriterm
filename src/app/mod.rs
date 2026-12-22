@@ -27,12 +27,13 @@ use crate::config::Config;
 use crate::session::{SESSION_VERSION, SavedLayout, SavedPane, SavedSession, SavedTab, SavedWindow};
 use crate::shell_integration::{self, Installed};
 use crate::term::input::InputOptions;
-use crate::term::{self, CellMetrics, SpawnOptions, TerminalSession};
+use crate::term::{self, CellMetrics, ClickTarget, SpawnOptions, TerminalSession};
 use crate::theme::Theme;
 use crate::{
-    ClearBuffer, ClosePane, CloseTab, Copy, DecreaseFontSize, Find, IncreaseFontSize, NewTab,
-    NewWindow, NextPane, NextTab, OpenCommandPalette, OpenSettings, Paste, PreviousPane,
-    PreviousTab, ResetFontSize, SplitDown, SplitRight, ZoomPane,
+    ClearBuffer, ClosePane, CloseTab, Copy, CopyLastOutput, DecreaseFontSize, Find,
+    IncreaseFontSize, NewTab, NewWindow, NextPane, NextTab, OpenCommandPalette, OpenSettings,
+    Paste, PreviousPane, PreviousTab, ResetFontSize, SplitDown, SplitRight, ToggleSidebar,
+    ZoomPane,
 };
 use crate::updater::UpdateStatus;
 
@@ -190,6 +191,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-n", NewWindow, None),
         KeyBinding::new("cmd-t", NewTab, None),
         KeyBinding::new("cmd-c", Copy, None),
+        KeyBinding::new("cmd-shift-c", CopyLastOutput, None),
         KeyBinding::new("cmd-v", Paste, None),
         KeyBinding::new("cmd-k", ClearBuffer, None),
         KeyBinding::new("cmd-=", IncreaseFontSize, None),
@@ -199,6 +201,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-[", PreviousTab, None),
         KeyBinding::new("cmd-shift-]", NextTab, None),
         KeyBinding::new("cmd-f", Find, None),
+        KeyBinding::new("cmd-shift-b", ToggleSidebar, None),
         KeyBinding::new("cmd-shift-p", OpenCommandPalette, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-w", ClosePane, None),
@@ -248,6 +251,8 @@ pub struct AppView {
     tmux: Option<TmuxState>,
     settings_open: bool,
     update_status: UpdateStatus,
+    toast: Option<String>,
+    toast_task: Option<Task<()>>,
     font_choices: Vec<String>,
     theme_choices: Vec<(String, String)>,
     hotkey_choices: Vec<Option<String>>,
@@ -384,6 +389,8 @@ impl AppView {
             tmux: None,
             settings_open: open_settings,
             update_status: UpdateStatus::Idle,
+            toast: None,
+            toast_task: None,
             font_choices,
             theme_choices,
             hotkey_choices,
@@ -1271,6 +1278,41 @@ impl AppView {
         cx.notify();
     }
 
+    pub(super) fn show_toast(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.toast = Some(msg);
+        if !cfg!(test) {
+            self.toast_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1800))
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.toast = None;
+                    cx.notify();
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn copy_last_output(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.active_session(cx) else {
+            return;
+        };
+        if let Some(output) = session.read(cx).last_command_output() {
+            let line_count = output.lines().count();
+            cx.write_to_clipboard(ClipboardItem::new_string(output));
+            self.show_toast(
+                format!(
+                    "Copied last output ({line_count} {})",
+                    if line_count == 1 { "line" } else { "lines" }
+                ),
+                cx,
+            );
+        } else {
+            self.show_toast("No command output to copy".into(), cx);
+        }
+    }
+
     fn copy(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.active_session(cx) else {
             return;
@@ -1283,27 +1325,79 @@ impl AppView {
         }
     }
 
-    fn paste(&mut self, cx: &mut Context<Self>) {
+    fn paste_clipboard_item(&mut self, item: ClipboardItem, cx: &mut Context<Self>) {
         self.marked_range = None;
         self.marked_string.clear();
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            return;
-        };
-        if let Some(search) = self.search.as_mut() {
-            let single_line: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
-            search.query.push_str(&single_line);
-            self.update_search(cx);
+        if let Some(text) = item.text() {
+            if let Some(palette) = self.palette.as_mut() {
+                let single_line: String =
+                    text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                palette.query.push_str(&single_line);
+                palette.selected = 0;
+                cx.notify();
+                return;
+            }
+            if let Some(search) = self.search.as_mut() {
+                let single_line: String =
+                    text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                search.query.push_str(&single_line);
+                self.update_search(cx);
+                cx.notify();
+                return;
+            }
+            if let Some(session) = self.active_session(cx) {
+                session.update(cx, |s, cx| {
+                    s.paste(&text);
+                    cx.notify();
+                });
+            }
             cx.notify();
             return;
         }
-        let Some(session) = self.active_session(cx) else {
+
+        // Non-text clipboard entries (Finder copied files or screenshots/images):
+        // write shell-escaped path(s) into the terminal so CLI tools & AI agents
+        // can consume them directly.
+        if self.search.is_some() || self.palette.is_some() {
+            return;
+        }
+        let mut pasted_paths: Vec<String> = Vec::new();
+        let mut saved_image = false;
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(paths) => {
+                    for p in paths.paths() {
+                        pasted_paths.push(shell_escape_path(&p.to_string_lossy()));
+                    }
+                }
+                ClipboardEntry::Image(img) => {
+                    if let Ok(path) = save_clipboard_image(img) {
+                        pasted_paths.push(shell_escape_path(&path.to_string_lossy()));
+                        saved_image = true;
+                    }
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        if !pasted_paths.is_empty() {
+            let text = pasted_paths.join(" ");
+            if let Some(session) = self.active_session(cx) {
+                session.update(cx, |s, cx| {
+                    s.write_bytes(text.as_bytes());
+                    cx.notify();
+                });
+            }
+            if saved_image {
+                self.show_toast("Pasted screenshot path".into(), cx);
+            }
+        }
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
             return;
         };
-        session.update(cx, |s, cx| {
-            s.paste(&text);
-            cx.notify();
-        });
-        cx.notify();
+        self.paste_clipboard_item(item, cx);
     }
 
     fn clear_buffer(&mut self, cx: &mut Context<Self>) {
@@ -1370,6 +1464,22 @@ impl AppView {
     }
     fn act_copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
         self.copy(cx);
+    }
+    fn act_copy_last_output(
+        &mut self,
+        _: &CopyLastOutput,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_last_output(cx);
+    }
+    fn act_toggle_sidebar(
+        &mut self,
+        _: &ToggleSidebar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_sidebar(window, cx);
     }
     fn act_paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
         self.paste(cx);
@@ -1470,10 +1580,10 @@ impl AppView {
         // event handled so AppKit doesn't fall through to its own shortcuts.
         if m.platform && !m.control && !m.alt {
             match (key, m.shift) {
-                ("n", false) | ("t", false) | ("w", _) | ("c", false) | ("v", false)
+                ("n", false) | ("t", false) | ("w", _) | ("c", _) | ("v", false)
                 | ("k", false) | ("f", false) | ("d", _) | (",", false) | ("=", _)
                 | ("+", _) | ("-", false) | ("0", false) | ("[", _) | ("]", _)
-                | ("p", true) | ("enter", true) | ("return", true) => {
+                | ("p", true) | ("b", true) | ("enter", true) | ("return", true) => {
                     cx.stop_propagation();
                     return;
                 }
@@ -1704,9 +1814,19 @@ impl AppView {
             return;
         }
         if event.button == MouseButton::Left && event.modifiers.platform {
-            let link = session.read(cx).link_at(event.position, bounds);
-            if let Some(url) = link {
-                cx.open_url(&url);
+            let target = session.read(cx).target_at(event.position, bounds);
+            if let Some(target) = target {
+                match target {
+                    ClickTarget::Url(url) => cx.open_url(&url),
+                    ClickTarget::File { path, line, col } => {
+                        crate::macos::open_file_in_editor(
+                            &path,
+                            line,
+                            col,
+                            self.config.editor.as_deref(),
+                        );
+                    }
+                }
                 return;
             }
         }
@@ -1870,8 +1990,10 @@ impl Render for AppView {
 
         let theme = self.theme.clone();
         let tab_bar = self.render_tab_bar(cx);
+        let sidebar = self.render_sidebar(cx);
         let terminal = self.render_terminal(cx);
         let search_bar = self.render_search_bar(cx);
+        let toast = self.render_toast();
         let window_bounds = window.bounds();
         let context_menu = self.render_context_menu(window_bounds, cx);
         let settings = self.render_settings(cx);
@@ -1892,6 +2014,7 @@ impl Render for AppView {
             .on_action(cx.listener(Self::act_new_tab))
             .on_action(cx.listener(Self::act_close_tab))
             .on_action(cx.listener(Self::act_copy))
+            .on_action(cx.listener(Self::act_copy_last_output))
             .on_action(cx.listener(Self::act_paste))
             .on_action(cx.listener(Self::act_clear))
             .on_action(cx.listener(Self::act_increase))
@@ -1906,6 +2029,7 @@ impl Render for AppView {
             .on_action(cx.listener(Self::act_zoom_pane))
             .on_action(cx.listener(Self::act_prev_pane))
             .on_action(cx.listener(Self::act_next_pane))
+            .on_action(cx.listener(Self::act_toggle_sidebar))
             .on_action(cx.listener(Self::act_open_palette))
             .on_action(cx.listener(Self::act_open_settings))
             .on_action(cx.listener(Self::act_check_for_updates))
@@ -1914,12 +2038,23 @@ impl Render for AppView {
                 div()
                     .relative()
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .flex_1()
                     .w_full()
                     .min_h_0()
-                    .child(terminal)
-                    .children(search_bar),
+                    .children(sidebar)
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(terminal)
+                            .children(search_bar)
+                            .children(toast),
+                    ),
             )
             .children(context_menu)
             .children(settings)
@@ -1980,27 +2115,8 @@ impl EntityInputHandler for AppView {
     }
 
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = item.text() {
-            self.marked_range = None;
-            self.marked_string.clear();
-            if let Some(search) = self.search.as_mut() {
-                let single_line: String =
-                    text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
-                search.query.push_str(&single_line);
-                self.update_search(cx);
-                window.notify_text_input_changed(&self.focus_handle);
-                cx.notify();
-                return;
-            }
-            if let Some(session) = self.active_session(cx) {
-                session.update(cx, |s, cx| {
-                    s.paste(&text);
-                    cx.notify();
-                });
-            }
-            window.notify_text_input_changed(&self.focus_handle);
-            cx.notify();
-        }
+        self.paste_clipboard_item(item, cx);
+        window.notify_text_input_changed(&self.focus_handle);
     }
 
     fn replace_text_in_range(
@@ -2115,4 +2231,34 @@ pub(super) fn shell_escape_path(path: &str) -> String {
         return path.to_string();
     }
     format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+/// Save a clipboard image to a temporary file so pasting a macOS screenshot
+/// inserts its file path directly into the terminal (useful for CLI AI agents).
+pub(super) fn save_clipboard_image(img: &gpui::Image) -> anyhow::Result<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let ext = match img.format() {
+        gpui::ImageFormat::Png => "png",
+        gpui::ImageFormat::Jpeg => "jpg",
+        gpui::ImageFormat::Webp => "webp",
+        gpui::ImageFormat::Gif => "gif",
+        gpui::ImageFormat::Bmp => "bmp",
+        _ => "png",
+    };
+    let path = std::env::temp_dir().join(format!(
+        "kiriterm-paste-{stamp}-{}.{ext}",
+        std::process::id()
+    ));
+    let raw = img.bytes();
+    if matches!(img.format(), gpui::ImageFormat::Tiff) {
+        if let Ok(decoded) = image::load_from_memory(raw) {
+            decoded.save_with_format(&path, image::ImageFormat::Png)?;
+            return Ok(path);
+        }
+    }
+    std::fs::write(&path, raw)?;
+    Ok(path)
 }

@@ -1920,3 +1920,173 @@ fn shell_escape_path_handles_spaces_and_quotes() {
         "'/tmp/it'\\''s here.txt'"
     );
 }
+
+#[gpui::test]
+async fn vertical_sidebar_toggles_and_detects_git_branch(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cx.executor().allow_parking();
+    cx.update(|cx| crate::app::bind_keys(cx));
+    let window = cx
+        .update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                view.update(cx, |view, cx| view.start(window, cx));
+                view
+            })
+        })
+        .await
+        .unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let view = window.root(&mut vcx).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    vcx.run_until_parked();
+
+    assert!(!view.read_with(&vcx, |view, _| view.config.show_sidebar));
+    vcx.simulate_keystrokes("cmd-shift-b");
+    assert!(view.read_with(&vcx, |view, _| view.config.show_sidebar));
+
+    // Setting cwd to this repository populates `git_branch` from `.git/HEAD`.
+    let repo_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    vcx.update(|_, cx| {
+        let session = view.read(cx).tabs[0].active_session();
+        session.update(cx, |s, cx| {
+            s.set_cwd(Some(repo_dir.clone()));
+            cx.notify();
+        });
+    });
+    vcx.run_until_parked();
+    let branch = view.read_with(&vcx, |view, cx| {
+        view.tabs[0].active_session().read(cx).git_branch.clone()
+    });
+    assert!(
+        branch.is_some(),
+        "expected git branch to be detected for {}",
+        repo_dir.display()
+    );
+
+    vcx.simulate_keystrokes("cmd-shift-b");
+    assert!(!view.read_with(&vcx, |view, _| view.config.show_sidebar));
+}
+
+#[gpui::test]
+async fn copy_last_command_output_and_records_block_duration(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cx.executor().allow_parking();
+    cx.update(|cx| crate::app::bind_keys(cx));
+    let window = cx
+        .update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                view.update(cx, |view, cx| view.start(window, cx));
+                view
+            })
+        })
+        .await
+        .unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let view = window.root(&mut vcx).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        let session = view.read(cx).tabs[0].active_session();
+        session.update(cx, |s, cx| {
+            s.feed(
+                b"\x1b]133;A\x07$ echo hi\r\n\x1b]133;C\x07RESULT_LINE_1\r\nRESULT_LINE_2\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ",
+                cx,
+            );
+            cx.notify();
+        });
+    });
+    vcx.run_until_parked();
+
+    let (block_count, exit_code, has_dur) = view.read_with(&vcx, |view, cx| {
+        let s = view.tabs[0].active_session();
+        let s = s.read(cx);
+        let b = s.command_blocks.last().copied();
+        (
+            s.command_blocks.len(),
+            b.and_then(|b| b.exit_code),
+            b.and_then(|b| b.duration_ms).is_some(),
+        )
+    });
+    assert_eq!(block_count, 1);
+    assert_eq!(exit_code, Some(0));
+    assert!(has_dur);
+
+    // Cmd+Shift+C copies only the last command's output.
+    vcx.simulate_keystrokes("cmd-shift-c");
+    let copied = vcx
+        .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .expect("clipboard should hold command output");
+    assert_eq!(copied, "RESULT_LINE_1\nRESULT_LINE_2");
+}
+
+#[gpui::test]
+async fn clipboard_image_paste_saves_temp_png_and_inserts_path(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cx.executor().allow_parking();
+    cx.update(|cx| crate::app::bind_keys(cx));
+    let window = cx
+        .update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                view.update(cx, |view, cx| view.start(window, cx));
+                view
+            })
+        })
+        .await
+        .unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let view = window.root(&mut vcx).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    vcx.run_until_parked();
+
+    let fake_png = gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        b"\x89PNG\r\n\x1a\nFAKE".to_vec(),
+    );
+    vcx.update(|_, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem {
+            entries: vec![gpui::ClipboardEntry::Image(fake_png)],
+        });
+    });
+
+    vcx.simulate_keystrokes("cmd-v");
+    let text = wait_for(&view, &mut vcx, "kiriterm-paste-");
+    assert!(text.contains("kiriterm-paste-") && text.contains(".png"), "screen was:\n{text}");
+
+    // Clean up the temporary pasted PNG file.
+    if let Some(tok) = text
+        .split_whitespace()
+        .find(|t| t.contains("kiriterm-paste-") && t.ends_with(".png"))
+    {
+        let p = std::path::Path::new(tok.trim_matches('\''));
+        assert!(p.is_file(), "pasted image file should exist at {}", p.display());
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[test]
+fn parse_file_target_resolves_relative_path_line_and_col() {
+    let repo_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let row = "error at src/main.rs:42:10 in build";
+    let col = row.find("src/main.rs").unwrap() + 4;
+    let target = crate::term::parse_file_target_at(row, col, Some(repo_dir));
+    assert_eq!(
+        target,
+        Some(crate::term::ClickTarget::File {
+            path: repo_dir.join("src/main.rs"),
+            line: Some(42),
+            col: Some(10),
+        })
+    );
+
+    // Non-existent paths should not match.
+    let fake_row = "version v0.3.0 released in foo/bar/nope.rs:1";
+    let fake_col = fake_row.find("foo/bar").unwrap() + 2;
+    assert_eq!(
+        crate::term::parse_file_target_at(fake_row, fake_col, Some(repo_dir)),
+        None
+    );
+}

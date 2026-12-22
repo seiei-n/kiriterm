@@ -1,6 +1,6 @@
 [package]
 name = "kiriterm"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "KiriTerm — an iTerm2-compatible macOS terminal emulator built with GPUI"

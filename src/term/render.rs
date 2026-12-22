@@ -736,6 +736,71 @@ pub fn paint_terminal(
         }
     }
 
+    // Inline command-block execution duration & exit-status badges (OSC 133).
+    for block in &session.command_blocks {
+        let Some(duration_ms) = block.duration_ms else {
+            continue;
+        };
+        let anchor_line = block.prompt_abs_line;
+        if anchor_line < visible_top || anchor_line >= visible_bottom {
+            continue;
+        }
+        let row = (anchor_line - visible_top) as usize;
+        let exit = block.exit_code.unwrap_or(0);
+        let dur_str = format_duration_ms(duration_ms);
+        let label = if exit == 0 {
+            format!("✓ {dur_str}")
+        } else {
+            format!("✗ {exit} · {dur_str}")
+        };
+        let color = hsla(if exit == 0 {
+            theme.ansi[2]
+        } else {
+            theme.ansi[1]
+        });
+        let pill_bg = Hsla {
+            a: 0.14,
+            ..color
+        };
+        let badge_font_size = px((f32::from(metrics.font_size) * 0.85).max(10.0));
+        let style = RunStyle {
+            bold: false,
+            italic: false,
+            color: Hsla { a: 0.85, ..color },
+            underline: None,
+            strikethrough: false,
+        };
+        let run = style.make_run(label.len(), font_family, fallbacks);
+        let shaped = window.text_system().shape_line(
+            label.into(),
+            badge_font_size,
+            &[run],
+            None,
+        );
+        let pill_w = shaped.width() + px(10.0);
+        let pill_h = px((cell_h - 2.0).max(12.0));
+        let pill_x = bounds.right() - pill_w - px(12.0);
+        let pill_y = origin.y + px(row as f32 * cell_h + 1.0);
+        if pill_x > bounds.left() + px(40.0) {
+            window.paint_quad(quad(
+                Bounds::new(point(pill_x, pill_y), size(pill_w, pill_h)),
+                px(4.0),
+                pill_bg,
+                px(0.0),
+                pill_bg,
+                BorderStyle::default(),
+            ));
+            let _ = shaped.paint(
+                point(pill_x + px(5.0), pill_y + px(1.0)),
+                pill_h,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+
     // iTerm2 badge.
     if let Some(badge) = session.badge.clone() {
         paint_badge(&badge, bounds, metrics, font_family, window, cx);
@@ -750,6 +815,17 @@ pub fn paint_terminal(
             a: inactive_dim.clamp(0.0, 0.75),
         };
         window.paint_quad(fill(bounds, dim_color));
+    }
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        let secs = ms / 1_000;
+        format!("{}m{}s", secs / 60, secs % 60)
     }
 }
 

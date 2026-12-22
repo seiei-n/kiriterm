@@ -283,6 +283,11 @@ impl AppView {
         self.apply_config_change(window, cx);
     }
 
+    pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.show_sidebar = !self.config.show_sidebar;
+        self.apply_config_change(window, cx);
+    }
+
     pub(super) fn toggle_restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.config.restore_session = !self.config.restore_session;
         if !self.config.restore_session && !cfg!(test) {
@@ -784,6 +789,18 @@ impl AppView {
                 this.toggle_auto_check_updates(window, cx);
             }),
         );
+        let sidebar_on = self.config.show_sidebar;
+        let sidebar_btn = settings_button(
+            ("set-toggle", 6),
+            if sidebar_on { "On" } else { "Off" },
+            if sidebar_on { accent } else { btn_bg },
+            hover_bg,
+            if sidebar_on { on_text } else { text_color },
+            cx.listener(|this, _e: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.toggle_sidebar(window, cx);
+            }),
+        );
         let restore_on = self.config.restore_session;
         let restore_btn = settings_button(
             ("set-toggle", 5),
@@ -1002,6 +1019,7 @@ impl AppView {
             .child(row("Cursor blink", blink_btn.into_any_element()))
             .child(row("Copy on select", copy_btn.into_any_element()))
             .child(row("Option as Meta", meta_btn.into_any_element()))
+            .child(row("Vertical sidebar", sidebar_btn.into_any_element()))
             .child(row("Restore session", restore_btn.into_any_element()))
             .child(row("Auto-check updates", auto_update_btn.into_any_element()))
             .child(row("Updates", update_controls))

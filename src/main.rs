@@ -33,6 +33,7 @@ actions!(
         PreviousPane,
         NextPane,
         Copy,
+        CopyLastOutput,
         Paste,
         ClearBuffer,
         IncreaseFontSize,
@@ -41,6 +42,7 @@ actions!(
         PreviousTab,
         NextTab,
         Find,
+        ToggleSidebar,
         OpenCommandPalette,
         OpenSettings,
         CheckForUpdates,
@@ -152,6 +154,8 @@ KEY BINDINGS (iTerm2-style defaults):
     Cmd+N                       New window
     Cmd+T / Cmd+W               New tab / close pane or tab
     Cmd+Shift+P                 Command palette
+    Cmd+Shift+B                 Toggle vertical tab sidebar
+    Cmd+Shift+C                 Copy last command output (OSC 133)
     Cmd+Shift+Enter             Toggle zoom on active split pane
     Cmd+Shift+[ / ]             Previous / next tab
     Cmd+1..9                    Select tab
@@ -366,12 +370,14 @@ fn main() {
             ]),
             Menu::new("Edit").items([
                 MenuItem::action("Copy", Copy),
+                MenuItem::action("Copy Last Command Output", CopyLastOutput),
                 MenuItem::action("Paste", Paste),
                 MenuItem::separator(),
                 MenuItem::action("Find…", Find),
             ]),
             Menu::new("View").items([
                 MenuItem::action("Command Palette…", OpenCommandPalette),
+                MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::separator(),
                 MenuItem::action("Increase Font Size", IncreaseFontSize),
                 MenuItem::action("Decrease Font Size", DecreaseFontSize),

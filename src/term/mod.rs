@@ -94,6 +94,27 @@ pub enum TabStatus {
     Error(i32),
 }
 
+/// Recorded command execution span from OSC 133 shell integration marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandBlock {
+    pub prompt_abs_line: i64,
+    pub output_start_abs_line: i64,
+    pub output_end_abs_line: Option<i64>,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u64>,
+}
+
+/// Clickable target resolved under Cmd+Click.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClickTarget {
+    Url(String),
+    File {
+        path: PathBuf,
+        line: Option<usize>,
+        col: Option<usize>,
+    },
+}
+
 /// Progress reported by a program through OSC 9;4.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Progress {
@@ -251,6 +272,7 @@ pub struct TerminalSession {
 
     pub title: String,
     pub cwd: Option<PathBuf>,
+    pub git_branch: Option<String>,
     pub remote_host: Option<(Option<String>, String)>,
     pub user_vars: HashMap<String, String>,
     pub shell_integration: Option<(String, Option<String>)>,
@@ -258,6 +280,8 @@ pub struct TerminalSession {
     pub highlight_cursor_line: bool,
     pub cursor_shape_override: Option<CursorShape>,
     pub marks: Vec<Mark>,
+    pub command_blocks: Vec<CommandBlock>,
+    last_prompt_abs_line: Option<i64>,
     pub annotations: Vec<Annotation>,
     pub open_annotation: Option<usize>,
     pub last_exit_code: Option<i32>,
@@ -313,6 +337,7 @@ impl TerminalSession {
             opts.scrollback.max(100),
         );
 
+        let initial_branch = opts.cwd.as_deref().and_then(git_branch_for_dir);
         let mut session = Self {
             term,
             processor: Processor::default(),
@@ -323,6 +348,7 @@ impl TerminalSession {
             writer_tx: None,
             title: String::new(),
             cwd: opts.cwd.clone(),
+            git_branch: initial_branch,
             remote_host: None,
             user_vars: HashMap::new(),
             shell_integration: None,
@@ -330,6 +356,8 @@ impl TerminalSession {
             highlight_cursor_line: false,
             cursor_shape_override: None,
             marks: Vec::new(),
+            command_blocks: Vec::new(),
+            last_prompt_abs_line: None,
             annotations: Vec::new(),
             open_annotation: None,
             last_exit_code: None,
@@ -473,6 +501,7 @@ impl TerminalSession {
             writer_tx: None,
             title: String::new(),
             cwd: None,
+            git_branch: None,
             remote_host: None,
             user_vars: HashMap::new(),
             shell_integration: None,
@@ -480,6 +509,8 @@ impl TerminalSession {
             highlight_cursor_line: false,
             cursor_shape_override: None,
             marks: Vec::new(),
+            command_blocks: Vec::new(),
+            last_prompt_abs_line: None,
             annotations: Vec::new(),
             open_annotation: None,
             last_exit_code: None,
@@ -695,7 +726,30 @@ impl TerminalSession {
         self.handle_rio_events(cx);
         self.term.damage_event_in_flight = false;
         self.trim_marks();
+        self.trim_command_blocks();
         self.trim_annotations();
+    }
+
+    fn trim_command_blocks(&mut self) {
+        let min_abs = self.term.lines_evicted() as i64;
+        if self
+            .command_blocks
+            .first()
+            .is_some_and(|b| b.output_end_abs_line.unwrap_or(b.output_start_abs_line) < min_abs)
+        {
+            self.command_blocks.retain(|b| {
+                b.output_end_abs_line.unwrap_or(b.output_start_abs_line) >= min_abs
+            });
+        }
+    }
+
+    /// Update `cwd` and refresh the cached Git branch without spawning any subprocess.
+    pub fn set_cwd(&mut self, dir: Option<PathBuf>) {
+        if self.cwd == dir {
+            return;
+        }
+        self.git_branch = dir.as_deref().and_then(git_branch_for_dir);
+        self.cwd = dir;
     }
 
     fn trim_annotations(&mut self) {
@@ -760,7 +814,7 @@ impl TerminalSession {
     fn handle_iterm2_event(&mut self, event: Iterm2Event, cx: &mut Context<Self>) {
         match event {
             Iterm2Event::SetMark => self.push_mark(MarkKind::User),
-            Iterm2Event::CurrentDir(dir) => self.cwd = Some(PathBuf::from(dir)),
+            Iterm2Event::CurrentDir(dir) => self.set_cwd(Some(PathBuf::from(dir))),
             Iterm2Event::RemoteHost { user, host } => self.remote_host = Some((user, host)),
             Iterm2Event::SetUserVar { name, value } => {
                 self.user_vars.insert(name, value);
@@ -771,6 +825,7 @@ impl TerminalSession {
             Iterm2Event::ClearScrollback => {
                 self.term.clear_saved_history();
                 self.trim_marks();
+                self.trim_command_blocks();
                 self.trim_annotations();
             }
             Iterm2Event::Copy(text) => {
@@ -870,9 +925,24 @@ impl TerminalSession {
                 self.write_bytes(reply.as_bytes());
             }
             Iterm2Event::Prompt(kind) => match kind {
-                PromptKind::PromptStart => self.push_mark(MarkKind::Prompt),
+                PromptKind::PromptStart => {
+                    self.push_mark(MarkKind::Prompt);
+                    self.last_prompt_abs_line = Some(self.current_abs_line());
+                }
                 PromptKind::CommandStart => {
                     self.push_mark(MarkKind::Command);
+                    let cur = self.current_abs_line();
+                    let prompt_line = self.last_prompt_abs_line.unwrap_or(cur);
+                    self.command_blocks.push(CommandBlock {
+                        prompt_abs_line: prompt_line,
+                        output_start_abs_line: cur,
+                        output_end_abs_line: None,
+                        exit_code: None,
+                        duration_ms: None,
+                    });
+                    if self.command_blocks.len() > 2_000 {
+                        self.command_blocks.drain(..self.command_blocks.len() - 2_000);
+                    }
                     self.command_started_at = Some(std::time::Instant::now());
                     self.tab_status = Some(TabStatus::Running);
                 }
@@ -886,8 +956,16 @@ impl TerminalSession {
                     } else {
                         TabStatus::Error(exit)
                     });
-                    if let Some(started) = self.command_started_at.take() {
-                        let elapsed = started.elapsed();
+                    let elapsed = self.command_started_at.take().map(|t| t.elapsed());
+                    let cur = self.current_abs_line();
+                    if let Some(block) = self.command_blocks.last_mut() {
+                        if block.output_end_abs_line.is_none() {
+                            block.output_end_abs_line = Some(cur);
+                            block.exit_code = Some(exit);
+                            block.duration_ms = elapsed.map(|d| d.as_millis() as u64);
+                        }
+                    }
+                    if let Some(elapsed) = elapsed {
                         if !self.blink_active
                             && self.notify_after_secs > 0
                             && elapsed >= std::time::Duration::from_secs(self.notify_after_secs)
@@ -957,7 +1035,8 @@ impl TerminalSession {
                     self.write_bytes(reply.as_bytes());
                 }
                 RioEvent::CurrentDirectoryChanged(_) => {
-                    self.cwd = self.term.current_directory.clone();
+                    let dir = self.term.current_directory.clone();
+                    self.set_cwd(dir);
                 }
                 RioEvent::CommandFinished { exit_status, .. } => {
                     if exit_status.is_some() {
@@ -1131,7 +1210,59 @@ impl TerminalSession {
     pub fn clear_scrollback(&mut self) {
         self.term.clear_saved_history();
         self.trim_marks();
+        self.trim_command_blocks();
         self.trim_annotations();
+    }
+
+    /// Extract the plain-text output of the most recent OSC 133 command block
+    /// (including lines that scrolled into history).
+    pub fn last_command_output(&self) -> Option<String> {
+        let block = self.command_blocks.last()?;
+        let base = self.term.lines_evicted() as i64 + self.term.history_size() as i64;
+        let min_abs = self.term.lines_evicted() as i64;
+        let max_abs = base + self.term.screen_lines() as i64 - 1;
+        let start_abs = block.output_start_abs_line.max(min_abs);
+        let raw_end = block
+            .output_end_abs_line
+            .unwrap_or_else(|| self.current_abs_line());
+        // OSC 133;D is emitted on the line where the next prompt is about to start;
+        // exclude that line when output spanned at least one line.
+        let end_abs = if raw_end > start_abs {
+            (raw_end - 1).min(max_abs)
+        } else {
+            raw_end.min(max_abs)
+        };
+        if end_abs < start_abs {
+            return None;
+        }
+        let mut lines = Vec::new();
+        for abs in start_abs..=end_abs {
+            let rel = (abs - base) as i32;
+            let row = &self.term.grid[Line(rel)];
+            let line: String = row
+                .inner
+                .iter()
+                .take(self.cols)
+                .filter(|sq| !matches!(
+                    sq.wide(),
+                    rio_vt::crosswords::square::Wide::Spacer
+                        | rio_vt::crosswords::square::Wide::LeadingSpacer
+                ))
+                .map(|sq| match sq.c() {
+                    '\0' => ' ',
+                    c => c,
+                })
+                .collect();
+            lines.push(line.trim_end().to_string());
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
     }
 
     pub fn jump_to_prompt(&mut self, forward: bool) -> bool {
@@ -1226,14 +1357,15 @@ impl TerminalSession {
         }
     }
 
-    /// Return the hyperlink (OSC 8) or plain URL under a window-space point.
-    pub fn link_at(&self, pos: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<String> {
+    /// Return the hyperlink (OSC 8), plain URL, or existing local `file:line[:col]`
+    /// target under a window-space point.
+    pub fn target_at(&self, pos: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<ClickTarget> {
         let (col, row) = self.screen_cell_at(pos, bounds);
         let line = Line(row as i32 - self.term.display_offset() as i32);
         if let Some(link) = self.term.cell_hyperlink(line, Column(col)) {
             let uri = link.uri().to_string();
             if !uri.is_empty() {
-                return Some(uri);
+                return Some(ClickTarget::Url(uri));
             }
         }
         let rows = self.term.visible_rows();
@@ -1247,18 +1379,18 @@ impl TerminalSession {
                 c => c,
             })
             .collect();
-        let re = regex::Regex::new(r#"(?:https?://|file://|mailto:)[^\s"'<>]+"#).ok()?;
-        for m in re.find_iter(&text) {
+        let url_re = regex::Regex::new(r#"(?:https?://|file://|mailto:)[^\s"'<>]+"#).ok()?;
+        for m in url_re.find_iter(&text) {
             let start = text[..m.start()].chars().count();
             let end = text[..m.end()].chars().count();
             if col >= start && col < end {
                 let url = m
                     .as_str()
                     .trim_end_matches(|c| matches!(c, ')' | ']' | '}' | ',' | '.' | ';' | ':'));
-                return Some(url.to_string());
+                return Some(ClickTarget::Url(url.to_string()));
             }
         }
-        None
+        parse_file_target_at(&text, col, self.cwd.as_deref())
     }
 
     pub fn display_title(&self) -> String {
@@ -1452,6 +1584,98 @@ impl Drop for TerminalSession {
             let _ = child.wait();
         }
     }
+}
+
+/// Read the current Git branch for `dir` directly from `.git/HEAD` (including
+/// worktrees and submodules) without spawning any subprocess.
+pub fn git_branch_for_dir(dir: &std::path::Path) -> Option<String> {
+    for ancestor in dir.ancestors() {
+        let dot_git = ancestor.join(".git");
+        let head_path = if dot_git.is_dir() {
+            dot_git.join("HEAD")
+        } else if dot_git.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let raw = content.trim().strip_prefix("gitdir:")?.trim();
+            let gitdir = if std::path::Path::new(raw).is_absolute() {
+                PathBuf::from(raw)
+            } else {
+                ancestor.join(raw)
+            };
+            gitdir.join("HEAD")
+        } else {
+            continue;
+        };
+        let head = std::fs::read_to_string(head_path).ok()?;
+        let head = head.trim();
+        if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
+            return Some(branch.to_string());
+        }
+        if head.len() >= 7 && head.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(head[..7].to_string());
+        }
+        return None;
+    }
+    None
+}
+
+/// Detect an existing local file path (with optional `:line[:col]`) under `col`
+/// in a single terminal row.
+pub fn parse_file_target_at(
+    row_text: &str,
+    col: usize,
+    cwd: Option<&std::path::Path>,
+) -> Option<ClickTarget> {
+    let re = regex::Regex::new(
+        r#"(?:~/|\.{1,2}/|/|[A-Za-z0-9_.\-]+/)[A-Za-z0-9_@.\-/]+(?::(\d+)(?::(\d+))?)?"#,
+    )
+    .ok()?;
+    for caps in re.captures_iter(row_text) {
+        let m = caps.get(0)?;
+        let start = row_text[..m.start()].chars().count();
+        let end = row_text[..m.end()].chars().count();
+        if col < start || col >= end {
+            continue;
+        }
+        let token = m
+            .as_str()
+            .trim_end_matches(|c| matches!(c, ')' | ']' | '}' | ',' | '.' | ';'));
+        let (path_str, line, col_num) = match (caps.get(1), caps.get(2)) {
+            (Some(l), Some(c)) => {
+                let suffix = format!(":{}:{}", l.as_str(), c.as_str());
+                (
+                    token.strip_suffix(&suffix).unwrap_or(token),
+                    l.as_str().parse::<usize>().ok(),
+                    c.as_str().parse::<usize>().ok(),
+                )
+            }
+            (Some(l), None) => {
+                let suffix = format!(":{}", l.as_str());
+                (
+                    token.strip_suffix(&suffix).unwrap_or(token),
+                    l.as_str().parse::<usize>().ok(),
+                    None,
+                )
+            }
+            _ => (token, None, None),
+        };
+        let resolved = if let Some(rest) = path_str.strip_prefix("~/") {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest))?
+        } else if std::path::Path::new(path_str).is_absolute() {
+            PathBuf::from(path_str)
+        } else if let Some(base) = cwd {
+            base.join(path_str)
+        } else {
+            continue;
+        };
+        if resolved.is_file() {
+            return Some(ClickTarget::File {
+                path: resolved,
+                line,
+                col: col_num,
+            });
+        }
+    }
+    None
 }
 
 /// Parse an iTerm2 color value (`RRGGBB`, `RGB`, `cs:RRGGBB`, `i:N`).

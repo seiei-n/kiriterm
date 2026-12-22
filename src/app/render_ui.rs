@@ -68,17 +68,40 @@ impl AppView {
 
         // Unified macOS titlebar: clear the traffic-light buttons on the left
         // and turn the trailing empty space into a native window drag region.
+        let sidebar_on = self.config.show_sidebar;
+        let sidebar_btn = div()
+            .id("toggle-sidebar-btn")
+            .px_2()
+            .h(px(24.0))
+            .mr_1()
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .text_xs()
+            .text_color(rgb(if sidebar_on {
+                theme.mark_prompt.to_hex()
+            } else {
+                theme.tab_inactive_text.to_hex()
+            }))
+            .cursor_pointer()
+            .hover(move |style| style.bg(rgb(theme.tab_active_background.to_hex())))
+            .on_click(cx.listener(|this, _event: &ClickEvent, window, cx| {
+                this.toggle_sidebar(window, cx);
+            }))
+            .child("◧");
+
         let mut bar = div()
             .id("tab-bar")
             .flex()
             .flex_row()
             .items_center()
             .h(px(38.0))
-            .pl(px(78.0))
+            .pl(px(76.0))
             .w_full()
             .flex_none()
             .bg(rgb(theme.tab_bar_background.to_hex()))
-            .text_sm();
+            .text_sm()
+            .child(sidebar_btn);
 
         for (i, (title, active, progress, tab_color, dot_color)) in tabs.into_iter().enumerate() {
             let bg = tab_color.unwrap_or(if active {
@@ -213,6 +236,237 @@ impl AppView {
         }
 
         bar.into_any_element()
+    }
+
+    pub(super) fn render_sidebar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.config.show_sidebar {
+            return None;
+        }
+        let theme = self.theme.clone();
+        let bg = rgb(theme.tab_bar_background.to_hex());
+        let active_bg = rgb(theme.tab_active_background.to_hex());
+        let border = rgb(theme.tab_active_background.to_hex());
+        let text_color = rgb(theme.tab_text.to_hex());
+        let dim_color = rgb(theme.tab_inactive_text.to_hex());
+        let accent = rgb(theme.mark_prompt.to_hex());
+
+        let home = std::env::var("HOME").ok();
+        let rows: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let session = tab.active_session();
+                let s = session.read(cx);
+                let title = s.display_title();
+                let cwd = s.cwd.as_ref().map(|p| {
+                    let full = p.to_string_lossy().into_owned();
+                    if let Some(h) = &home {
+                        if let Some(rest) = full.strip_prefix(h.as_str()) {
+                            return if rest.is_empty() {
+                                "~".to_string()
+                            } else {
+                                format!("~{rest}")
+                            };
+                        }
+                    }
+                    full
+                });
+                let branch = s.git_branch.clone();
+                let is_active = i == self.active;
+                let any_attention = tab.panes.iter().any(|p| p.session.read(cx).attention);
+                let any_running = tab
+                    .panes
+                    .iter()
+                    .any(|p| matches!(p.session.read(cx).tab_status, Some(TabStatus::Running)));
+                let any_error = tab
+                    .panes
+                    .iter()
+                    .any(|p| matches!(p.session.read(cx).tab_status, Some(TabStatus::Error(_))));
+                let any_success = tab
+                    .panes
+                    .iter()
+                    .any(|p| matches!(p.session.read(cx).tab_status, Some(TabStatus::Success)));
+                let dot_color = if !is_active && any_error {
+                    Some(theme.ansi[1])
+                } else if !is_active && any_attention {
+                    Some(theme.ansi[3])
+                } else if any_running {
+                    Some(theme.mark_prompt)
+                } else if !is_active && any_success {
+                    Some(theme.ansi[2])
+                } else {
+                    None
+                };
+                let pane_badge = if tab.panes.len() > 1 {
+                    if tab.zoomed {
+                        Some(format!("{} · ZOOM", tab.panes.len()))
+                    } else {
+                        Some(format!("{} panes", tab.panes.len()))
+                    }
+                } else {
+                    None
+                };
+                (i, title, cwd, branch, is_active, dot_color, pane_badge)
+            })
+            .collect();
+
+        let mut list = div().flex().flex_col().flex_1().gap_1().p_2().overflow_hidden();
+        for (i, title, cwd, branch, is_active, dot_color, pane_badge) in rows {
+            let mut card = div()
+                .id(("sidebar-tab", i))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(move |style| style.bg(active_bg))
+                .on_click(cx.listener(move |this, _e: &ClickEvent, window, cx| {
+                    this.select_tab(i, window, cx);
+                }));
+            if is_active {
+                card = card.bg(active_bg);
+            }
+
+            let mut top_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1();
+            let mut title_box = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .min_w_0();
+            if let Some(dot) = dot_color {
+                title_box = title_box.child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(rgb(dot.to_hex())),
+                );
+            }
+            title_box = title_box.child(
+                div()
+                    .truncate()
+                    .text_sm()
+                    .text_color(if is_active { text_color } else { dim_color })
+                    .child(title),
+            );
+            top_row = top_row.child(title_box).child(
+                div()
+                    .id(("sidebar-close", i))
+                    .px_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(dim_color)
+                    .hover(|s| s.bg(rgb(0x444444)))
+                    .on_click(cx.listener(move |this, _e: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.close_tab(i, window, cx);
+                    }))
+                    .child("×"),
+            );
+            card = card.child(top_row);
+
+            if branch.is_some() || pane_badge.is_some() {
+                let mut meta = div().flex().flex_row().items_center().gap_2().text_xs();
+                if let Some(br) = branch {
+                    meta = meta.child(div().truncate().text_color(accent).child(format!("⎇ {br}")));
+                }
+                if let Some(badge) = pane_badge {
+                    meta = meta.child(div().text_color(dim_color).child(badge));
+                }
+                card = card.child(meta);
+            }
+            if let Some(path) = cwd {
+                card = card.child(div().truncate().text_xs().text_color(dim_color).child(path));
+            }
+            list = list.child(card);
+        }
+
+        let footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_2()
+            .py_2()
+            .border_t_1()
+            .border_color(border)
+            .text_xs()
+            .child(
+                div()
+                    .id("sidebar-new-tab")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_color(text_color)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(active_bg))
+                    .on_click(cx.listener(|this, _e: &ClickEvent, window, cx| {
+                        this.new_tab(window, cx);
+                    }))
+                    .child("+ New Tab"),
+            )
+            .child(
+                div()
+                    .id("sidebar-palette")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_color(dim_color)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(active_bg))
+                    .on_click(cx.listener(|this, _e: &ClickEvent, window, cx| {
+                        this.open_palette(window, cx);
+                    }))
+                    .child("⌘⇧P"),
+            );
+
+        Some(
+            div()
+                .id("vertical-sidebar")
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w(px(220.0))
+                .h_full()
+                .bg(bg)
+                .border_r_1()
+                .border_color(border)
+                .child(list)
+                .child(footer)
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_toast(&self) -> Option<AnyElement> {
+        let msg = self.toast.as_ref()?;
+        let theme = &self.theme;
+        Some(
+            div()
+                .absolute()
+                .bottom(px(14.0))
+                .right(px(18.0))
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(theme.mark_prompt.to_hex()))
+                .bg(rgb(theme.tab_bar_background.to_hex()))
+                .text_xs()
+                .text_color(rgb(theme.tab_text.to_hex()))
+                .shadow_lg()
+                .child(msg.clone())
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_context_menu(

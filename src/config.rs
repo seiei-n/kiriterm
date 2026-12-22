@@ -100,6 +100,12 @@ pub struct Config {
     /// Notify automatically when a command running in a background tab takes
     /// at least this many seconds (0 disables auto-notification).
     pub notify_after_secs: u64,
+    /// Show the vertical tab & workspace sidebar on the left (`Cmd+Shift+B`).
+    pub show_sidebar: bool,
+    /// Editor command used when Cmd+clicking `file:line[:col]` paths
+    /// (e.g. "zed", "cursor", "code"). Defaults to `$VISUAL` / `$EDITOR` / auto.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor: Option<String>,
 }
 
 impl Default for Config {
@@ -128,6 +134,8 @@ impl Default for Config {
             restore_session: true,
             inactive_pane_dim: 0.22,
             notify_after_secs: 10,
+            show_sidebar: false,
+            editor: None,
         }
     }
 }
