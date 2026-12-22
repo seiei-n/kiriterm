@@ -19,6 +19,13 @@ use crate::{
     NextPane, NextTab, Paste, PreviousPane, PreviousTab, ResetFontSize, SplitDown, SplitRight,
 };
 
+/// Right-click context menu position (window coordinates).
+#[derive(Clone, Copy)]
+struct ContextMenuState {
+    x: Pixels,
+    y: Pixels,
+}
+
 /// In-terminal search state (Cmd+F).
 #[derive(Default)]
 struct SearchUi {
@@ -226,6 +233,7 @@ pub struct AppView {
     marked_range: Option<Range<usize>>,
     marked_string: String,
     search: Option<SearchUi>,
+    context_menu: Option<ContextMenuState>,
     last_title: String,
     exited_check: bool,
 }
@@ -310,6 +318,7 @@ impl AppView {
             marked_range: None,
             marked_string: String::new(),
             search: None,
+            context_menu: None,
             last_title: String::new(),
             exited_check: false,
         }
@@ -481,11 +490,13 @@ impl AppView {
             scrollback: self.config.scrollback,
             env,
             theme: self.theme.clone(),
+            cursor_blink: self.config.cursor_blink,
         };
         cx.new(|cx| TerminalSession::new(&opts, cx))
     }
 
     fn clear_marked(&mut self, window: &mut Window) {
+        self.context_menu = None;
         if self.marked_range.take().is_some() {
             self.marked_string.clear();
             window.notify_text_input_changed(&self.focus_handle);
@@ -977,6 +988,15 @@ impl AppView {
     // ------------------------------------------------------------------
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            cx.notify();
+        }
         if self.search.is_some() {
             self.handle_search_key(event, _window, cx);
             return;
@@ -1088,6 +1108,15 @@ impl AppView {
         let Some(session) = self.session_by_id(pane_id) else {
             return;
         };
+        // Right-click: let programs with mouse reporting receive it; otherwise
+        // open the context menu.
+        if event.button == MouseButton::Right
+            && (!session.read(cx).mouse_reporting() || event.modifiers.shift)
+        {
+            self.context_menu = Some(ContextMenuState { x: event.position.x, y: event.position.y });
+            cx.notify();
+            return;
+        }
         if event.button == MouseButton::Left && event.modifiers.platform {
             let link = session.read(cx).link_at(event.position, bounds);
             if let Some(url) = link {
@@ -1149,6 +1178,13 @@ impl AppView {
                 cx.notify();
             }
         });
+        if event.button == MouseButton::Left && self.config.copy_on_select {
+            if let Some(text) = session.read(cx).copy_selection() {
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -1369,6 +1405,159 @@ impl AppView {
                         }))
                         .child("×"),
                 )
+                .into_any_element(),
+        )
+    }
+
+    fn render_context_menu(&mut self, window_bounds: Bounds<Pixels>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.context_menu?;
+        let max_x = f32::from(window_bounds.size.width) - 214.0;
+        let max_y = f32::from(window_bounds.size.height) - 270.0;
+        let menu_x = px(f32::from(menu.x).min(max_x.max(0.0)));
+        let menu_y = px(f32::from(menu.y).min(max_y.max(0.0)));
+        let theme = self.theme.clone();
+        let text_color = rgb(theme.tab_text.to_hex());
+        let hover_bg = rgb(theme.tab_active_background.to_hex());
+        let bg = rgb(theme.tab_bar_background.to_hex());
+        let border = rgb(theme.tab_active_background.to_hex());
+        let separator = rgb(theme.tab_active_background.to_hex());
+        let disabled_color = rgb(theme.tab_inactive_text.to_hex());
+
+        let item = |id: &'static str, label: &str, enabled: bool| {
+            let color = if enabled { text_color } else { disabled_color };
+            let mut el = div()
+                .id(id)
+                .flex()
+                .items_center()
+                .h(px(26.0))
+                .px_3()
+                .text_sm()
+                .text_color(color)
+                .child(label.to_string());
+            if enabled {
+                el = el.cursor_pointer().hover(move |style| style.bg(hover_bg));
+            }
+            el
+        };
+        let sep = || div().h(px(1.0)).w_full().my_1().bg(separator);
+        let has_selection = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| {
+                let s = tab.active_session();
+                let text = s.read(cx).copy_selection();
+                text
+            })
+            .is_some_and(|t| !t.is_empty());
+
+        let menu_el = div()
+            .id("context-menu")
+            .occlude()
+            .absolute()
+            .left(menu_x)
+            .top(menu_y)
+            .flex()
+            .flex_col()
+            .w(px(210.0))
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .shadow_lg()
+            .child(item("ctx-copy", "Copy", has_selection).on_click(cx.listener(
+                |this, _event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    this.copy(cx);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                },
+            )))
+            .child(item("ctx-paste", "Paste", true).on_click(cx.listener(
+                |this, _event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    this.paste(cx);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                },
+            )))
+            .child(sep())
+            .child(item("ctx-clear", "Clear Buffer", true).on_click(cx.listener(
+                |this, _event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    this.clear_buffer(cx);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                },
+            )))
+            .child(sep())
+            .child(
+                item("ctx-split-right", "Split Vertically", true).on_click(cx.listener(
+                    |this, _event: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        this.split_active(SplitDir::Row, window, cx);
+                    },
+                )),
+            )
+            .child(
+                item("ctx-split-down", "Split Horizontally", true).on_click(cx.listener(
+                    |this, _event: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        this.split_active(SplitDir::Column, window, cx);
+                    },
+                )),
+            )
+            .child(item("ctx-close-pane", "Close Pane", true).on_click(cx.listener(
+                |this, _event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    this.close_active_pane(window, cx);
+                },
+            )))
+            .child(sep())
+            .child(item("ctx-find", "Find…", true).on_click(cx.listener(
+                |this, _event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    this.open_search(window, cx);
+                },
+            )));
+
+        let backdrop = div()
+            .id("context-menu-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }),
+            );
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .child(backdrop)
+                .child(menu_el)
                 .into_any_element(),
         )
     }
@@ -1697,9 +1886,12 @@ impl Render for AppView {
         let tab_bar = self.render_tab_bar(cx);
         let terminal = self.render_terminal(cx);
         let search_bar = self.render_search_bar(cx);
+        let window_bounds = window.bounds();
+        let context_menu = self.render_context_menu(window_bounds, cx);
 
         div()
             .id("gpterm-root")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1736,6 +1928,7 @@ impl Render for AppView {
                     .child(terminal)
                     .children(search_bar),
             )
+            .children(context_menu)
     }
 }
 
@@ -1904,7 +2097,8 @@ impl EntityInputHandler for AppView {
 mod tests {
     use super::{AppView, CliOptions};
     use gpui::{
-        AppContext, Entity, EntityInputHandler, TestAppContext, VisualTestContext, WindowOptions,
+        AppContext, Entity, EntityInputHandler, Modifiers, MouseButton, TestAppContext,
+        VisualTestContext, WindowOptions, point, px,
     };
     use rio_vt::crosswords::square::Wide;
     use std::time::Duration;
@@ -2455,6 +2649,134 @@ mod tests {
             }
         }
         assert!(settled, "exited pane was not removed from the split");
+    }
+
+    #[gpui::test]
+    async fn drag_selection_copies_on_select(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::app::bind_keys(cx));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        vcx.run_until_parked();
+
+        let p0 = view.read_with(&vcx, |view, _| view.tabs[0].active_pane);
+        vcx.update(|_, cx| {
+            let session = view.read(cx).tabs[0].active_session();
+            session.update(cx, |session, cx| {
+                session.feed(b"hello world\r\n", cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+
+        let bounds = view.read_with(&vcx, |view, _| view.pane_bounds(p0));
+        let metrics = view.read_with(&vcx, |view, _| *view.metrics_store.borrow());
+        assert!(bounds.size.width > px(0.0), "pane bounds not laid out: {bounds:?}");
+        let cell_pos = |col: usize, row: usize| {
+            bounds.origin
+                + gpui::point(
+                    px((col as f32 + 0.5) * f32::from(metrics.width)),
+                    px((row as f32 + 0.5) * f32::from(metrics.height)),
+                )
+        };
+        // Drag from column 1 to column 5 on the first line ("hello").
+        vcx.simulate_mouse_down(cell_pos(1, 0), MouseButton::Left, gpui::Modifiers::default());
+        vcx.simulate_mouse_move(cell_pos(5, 0), Some(MouseButton::Left), gpui::Modifiers::default());
+        vcx.simulate_mouse_up(cell_pos(5, 0), MouseButton::Left, gpui::Modifiers::default());
+
+        let copied = vcx.update(|_, cx| {
+            cx.read_from_clipboard().and_then(|item| item.text())
+        });
+        let copied = copied.expect("selection should be copied on mouse up");
+        assert!(
+            copied.contains("ello") || copied.contains("hello"),
+            "unexpected clipboard content: {copied:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn right_click_opens_context_menu(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::app::bind_keys(cx));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        vcx.run_until_parked();
+
+        let p0 = view.read_with(&vcx, |view, _| view.tabs[0].active_pane);
+        let bounds = view.read_with(&vcx, |view, _| view.pane_bounds(p0));
+        let pos = bounds.origin + gpui::point(px(30.0), px(20.0));
+        vcx.simulate_mouse_down(pos, MouseButton::Right, gpui::Modifiers::default());
+        assert!(view.read_with(&vcx, |view, _| view.context_menu.is_some()));
+        // Escape dismisses the menu.
+        vcx.simulate_keystrokes("escape");
+        assert!(view.read_with(&vcx, |view, _| view.context_menu.is_none()));
+        // Right-click again and dismiss by clicking the backdrop.
+        vcx.simulate_mouse_down(pos, MouseButton::Right, gpui::Modifiers::default());
+        assert!(view.read_with(&vcx, |view, _| view.context_menu.is_some()));
+        vcx.simulate_mouse_down(
+            bounds.origin + gpui::point(px(5.0), px(5.0)),
+            MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        assert!(view.read_with(&vcx, |view, _| view.context_menu.is_none()));
+    }
+
+    #[gpui::test]
+    async fn cursor_blinks_when_idle_and_resets_on_input(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::app::bind_keys(cx));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        vcx.run_until_parked();
+
+        let blink_state = |view: &Entity<AppView>, cx: &mut TestAppContext| {
+            view.read_with(cx, |view, cx| {
+                let s = view.tabs[0].active_session();
+                let s = s.read(cx);
+                (s.cursor_blink, s.blink_on)
+            })
+        };
+        assert_eq!(blink_state(&view, &mut vcx), (true, true));
+        // Advance the test clock past the 530ms blink interval.
+        vcx.executor().advance_clock(Duration::from_millis(600));
+        vcx.run_until_parked();
+        assert!(!blink_state(&view, &mut vcx).1, "cursor should blink off after idle");
+        // Typing resets the blink phase so the cursor is solid again.
+        vcx.simulate_keystrokes("a");
+        assert!(blink_state(&view, &mut vcx).1);
     }
 
     #[gpui::test]

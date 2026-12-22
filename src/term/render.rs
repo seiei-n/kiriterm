@@ -264,7 +264,14 @@ pub fn paint_terminal(
     let cursor_shape = session.cursor_shape_override.unwrap_or(cursor.content);
     let cursor_point = cursor.pos;
     let preedit_active = preedit.is_some_and(|text| !text.is_empty());
-    let cursor_visible = cursor_shape != CursorShape::Hidden && !preedit_active;
+    // Blinking cursor: stay solid while unfocused (hollow), right after
+    // input/output, or when blinking is disabled.
+    let blink_show = !session.cursor_blink
+        || !focused
+        || session.blink_on
+        || session.last_activity.elapsed() < std::time::Duration::from_millis(500);
+    let cursor_visible =
+        cursor_shape != CursorShape::Hidden && !preedit_active && blink_show;
     let selection_range = session
         .term
         .selection

@@ -30,6 +30,8 @@ pub struct Config {
     pub shell: Option<String>,
     /// Cursor blinking.
     pub cursor_blink: bool,
+    /// Copy the selected text to the clipboard when a mouse selection ends.
+    pub copy_on_select: bool,
     /// Directory new tabs start in (defaults to the active tab's directory).
     pub default_directory: Option<String>,
     /// Terminal padding in px.
@@ -49,6 +51,7 @@ impl Default for Config {
             shell_integration: true,
             shell: None,
             cursor_blink: true,
+            copy_on_select: true,
             default_directory: None,
             padding: 8.0,
         }

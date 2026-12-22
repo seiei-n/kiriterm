@@ -112,6 +112,7 @@ pub struct SpawnOptions {
     /// Extra environment variables (used for zsh shell-integration bootstrap).
     pub env: Vec<(String, String)>,
     pub theme: Theme,
+    pub cursor_blink: bool,
 }
 
 struct PtyParts {
@@ -214,6 +215,9 @@ pub struct TerminalSession {
     pub bell_count: u64,
     pub attention: bool,
     pub theme: Theme,
+    pub cursor_blink: bool,
+    pub blink_on: bool,
+    pub last_activity: std::time::Instant,
 }
 
 impl TerminalSession {
@@ -261,6 +265,9 @@ impl TerminalSession {
             bell_count: 0,
             attention: false,
             theme: opts.theme.clone(),
+            cursor_blink: opts.cursor_blink,
+            blink_on: true,
+            last_activity: std::time::Instant::now(),
         };
 
         match spawn_pty(opts) {
@@ -318,7 +325,36 @@ impl TerminalSession {
             }
         }
 
+        if opts.cursor_blink {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(530))
+                        .await;
+                    let alive = this.update(cx, |session, cx| {
+                        session.blink_on = !session.blink_on;
+                        cx.notify();
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         session
+    }
+
+    /// Reset the cursor blink phase on user activity.
+    fn touch(&mut self) {
+        self.blink_on = true;
+        self.last_activity = std::time::Instant::now();
+    }
+
+    /// Whether the program asked for mouse reporting.
+    pub fn mouse_reporting(&self) -> bool {
+        in_mouse_mode(self.term.mode())
     }
 
     // ------------------------------------------------------------------
@@ -336,6 +372,9 @@ impl TerminalSession {
 
     /// Feed raw PTY output through the iTerm2 filter and VT parser.
     pub fn feed(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        if !bytes.is_empty() {
+            self.touch();
+        }
         let segments = self.filter.feed_segments(bytes);
         for segment in segments {
             match segment {
@@ -584,6 +623,9 @@ impl TerminalSession {
             self.term.keyboard_mode(),
             options,
         );
+        if !bytes.is_empty() {
+            self.touch();
+        }
         self.write_bytes(&bytes);
     }
 
@@ -598,6 +640,7 @@ impl TerminalSession {
     }
 
     pub fn paste(&mut self, text: &str) {
+        self.touch();
         let mode = self.term.mode();
         if mode.contains(Mode::BRACKETED_PASTE) {
             let mut bytes = Vec::with_capacity(text.len() + 16);
@@ -801,6 +844,7 @@ impl TerminalSession {
         click_count: usize,
         modifiers: Modifiers,
     ) -> bool {
+        self.touch();
         let mode = self.term.mode();
         let (col, row) = self.screen_cell_at(pos, bounds);
         if in_mouse_mode(mode) && !modifiers.shift {
@@ -895,6 +939,7 @@ impl TerminalSession {
         if lines == 0 {
             return false;
         }
+        self.touch();
         let mode = self.term.mode();
         let (col, row) = self.screen_cell_at(pos, bounds);
         if in_mouse_mode(mode) && !modifiers.shift {
