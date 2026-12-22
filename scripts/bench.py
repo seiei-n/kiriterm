@@ -130,6 +130,30 @@ def get_rss_mb(pid: int | None) -> float | None:
         return None
 
 
+def get_phys_footprint_mb(pid: int | None) -> float | None:
+    """Read macOS `footprint` phys_footprint (same metric as Activity Monitor)."""
+    if not pid:
+        return None
+    try:
+        out = subprocess.check_output(
+            ["footprint", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL
+        )
+        for line in out.splitlines():
+            if "phys_footprint:" in line:
+                # Example: "phys_footprint: 42 MB" or "phys_footprint: 42100 KB"
+                parts = line.split("phys_footprint:", 1)[1].strip().split()
+                val = float(parts[0])
+                unit = parts[1].upper() if len(parts) > 1 else "MB"
+                if unit == "KB":
+                    val /= 1024.0
+                elif unit == "GB":
+                    val *= 1024.0
+                return round(val, 1)
+    except Exception:
+        pass
+    return None
+
+
 def find_terminal_pid(name_hint: str | None) -> int | None:
     """Locate the enclosing GUI terminal app process for RSS measurement."""
     # iTerm2 spawns shells via a separate small `iTermServer` helper, so look
@@ -176,6 +200,7 @@ def run_benchmark(
     if term_pid is None:
         term_pid = find_terminal_pid(label)
     rss_before = get_rss_mb(term_pid)
+    phys_before = get_phys_footprint_mb(term_pid)
 
     results: dict[str, dict] = {}
     try:
@@ -223,10 +248,13 @@ def run_benchmark(
         os.close(tty_fd)
 
     rss_after = get_rss_mb(term_pid)
+    phys_after = get_phys_footprint_mb(term_pid)
     report = {
         "terminal": label or os.environ.get("TERM_PROGRAM", "unknown"),
         "dsr_sync": dsr_ok,
         "runs": runs,
+        "phys_before_mb": phys_before,
+        "phys_after_mb": phys_after,
         "rss_before_mb": rss_before,
         "rss_after_mb": rss_after,
         "benchmarks": results,
@@ -361,6 +389,18 @@ def print_markdown_table(reports: list[dict]) -> None:
             ratio = i_ms / k_ms if k_ms > 0 else 0.0
             cols.append(f"**{ratio:.1f}x faster**")
         print(f"| {title} ({size_mb:.1f} MB) | " + " | ".join(cols) + " |")
+
+    phys_cols = []
+    for r in reports:
+        before = r.get("phys_before_mb")
+        after = r.get("phys_after_mb")
+        if before is not None and after is not None:
+            phys_cols.append(f"{before:.0f} MB → {after:.0f} MB")
+        else:
+            phys_cols.append("n/a")
+    if has_speedup:
+        phys_cols.append("—")
+    print("| Physical Footprint (`footprint`) | " + " | ".join(phys_cols) + " |")
 
     rss_cols = []
     for r in reports:

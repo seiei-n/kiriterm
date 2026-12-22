@@ -41,6 +41,7 @@ Built on Zed's [GPUI](https://www.gpui.rs/) framework with batched PTY I/O, on-d
 - **Automatic Nerd Font fallback** (prioritizing Mono variants) + Emoji & CJK wide glyphs
 - **Inline IME composition** for Japanese / CJK input with caret & underline at the cursor
 - **Frosted glass translucency & blur** (`NSVisualEffectView`), tunable live in Settings
+- **Low, bounded memory footprint** — ~**42 MB** physical footprint idle, ~**45 MB** (+3 MB) with a full 10,000-line scrollback ring
 - **Inline graphics**: `OSC 1337` (single & multipart), Sixel, and Kitty graphics protocol
 
 ### Modern macOS Desktop Ergonomics
@@ -84,6 +85,17 @@ End-to-end throughput measured in real GUI windows using DSR (`ESC[6n`) synchron
 | 24-bit Truecolor SGR (40k lines, 3.7 MB) | **20 ms** (186 MB/s) | 96 ms (38 MB/s) | **4.9× faster** |
 | Mixed SGR Attributes (25k lines, 2.3 MB) | **12 ms** (181 MB/s) | 106 ms (22 MB/s) | **8.5× faster** |
 | Japanese CJK + Emoji (40k lines, 3.9 MB) | **23 ms** (170 MB/s) | 388 ms (10 MB/s) | **16.9× faster** |
+
+#### Memory Footprint
+
+Measured with macOS `footprint` (`phys_footprint`, the same metric shown in Activity Monitor):
+
+| State | Physical Footprint | RSS |
+|---|---:|---:|
+| KiriTerm (1 tab, idle) | **42 MB** | 106 MB |
+| KiriTerm (1 tab, full 10,000-line scrollback) | **45 MB** (+3 MB) | 108 MB |
+
+Because `rio-vt` stores cells in a fixed-size ring buffer without extra DOM/index layers, memory stays flat even during long sessions and heavy output (compared to typical long-running iTerm2 sessions that commonly grow to 150–400+ MB).
 
 Reproduce on your own machine:
 
