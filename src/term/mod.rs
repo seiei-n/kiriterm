@@ -12,6 +12,8 @@ use gpui::{
     Bounds, ClipboardItem, Context, Font, FontFeatures, FontStyle, FontWeight, Modifiers,
     MouseButton, Pixels, Point, RenderImage, SharedString, Window, px,
 };
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use rio_vt::ansi::{ClearMode, CursorShape};
 use rio_vt::performer::handler::Handler;
@@ -20,18 +22,19 @@ use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::pos::{Column, Direction, Line, Pos, Side};
 use rio_vt::crosswords::search::{RegexIter, RegexSearch};
 use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
-use rio_vt::event::{EventListener, RioEvent, WindowId};
+use rio_vt::event::{EventListener, ProgressState, RioEvent, WindowId};
 use rio_vt::performer::handler::Processor;
 use rio_vt::selection::{Selection, SelectionType};
 
 use crate::iterm2::{CAPABILITIES, Iterm2Event, Iterm2Filter, PromptKind, Segment};
-use crate::theme::Theme;
+use crate::theme::{Rgb, Theme};
 
 #[derive(Clone, Copy, Debug)]
 pub struct CellMetrics {
     pub width: Pixels,
     pub height: Pixels,
     pub font_size: Pixels,
+    pub scale: f32,
 }
 
 /// Measure the monospace cell box for a font.
@@ -55,7 +58,7 @@ pub fn compute_cell_metrics(
         .map(|s| s.width)
         .unwrap_or_else(|_| px(f32::from(font_size) * 0.6));
     let height = px((f32::from(font_size) * line_height_ratio).round());
-    CellMetrics { width, height, font_size }
+    CellMetrics { width, height, font_size, scale: window.scale_factor() }
 }
 
 /// Collects terminal events emitted by the VT engine.
@@ -80,6 +83,13 @@ pub enum MarkKind {
     Command,
     /// User mark (`OSC 1337;SetMark`).
     User,
+}
+
+/// Progress reported by a program through OSC 9;4.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Progress {
+    pub state: ProgressState,
+    pub percent: Option<u8>,
 }
 
 /// A search match in stable absolute grid coordinates.
@@ -230,6 +240,13 @@ pub struct TerminalSession {
     pub cursor_blink: bool,
     pub blink_on: bool,
     pub last_activity: std::time::Instant,
+    /// Runtime palette overrides from `OSC 1337;SetColors`.
+    pub color_overrides: HashMap<String, Rgb>,
+    /// Tab color from `OSC 1337;SetColors=tab=...`.
+    pub tab_color: Option<Rgb>,
+    /// Progress bar from OSC 9;4.
+    pub progress: Option<Progress>,
+    pub cell_scale: f32,
 }
 
 impl TerminalSession {
@@ -282,6 +299,10 @@ impl TerminalSession {
             cursor_blink: opts.cursor_blink,
             blink_on: true,
             last_activity: std::time::Instant::now(),
+            color_overrides: HashMap::new(),
+            tab_color: None,
+            progress: None,
+            cell_scale: 2.0,
         };
 
         match spawn_pty(opts) {
@@ -483,6 +504,51 @@ impl TerminalSession {
             Iterm2Event::Copy(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
+            Iterm2Event::SetColors(pairs) => {
+                for (key, value) in pairs {
+                    if key == "tab" {
+                        if value == "default" {
+                            self.tab_color = None;
+                        } else if let Some(color) = parse_color_value(&value, &self.theme) {
+                            self.tab_color = Some(color);
+                        }
+                    } else if key == "preset" {
+                        // Changing color presets at runtime is not supported.
+                    } else if let Some(color) = parse_color_value(&value, &self.theme) {
+                        self.color_overrides.insert(key, color);
+                    }
+                }
+            }
+            Iterm2Event::ReportCellSize => {
+                let reply = format!(
+                    "\x1b]1337;ReportCellSize={};{};{}\x1b\\",
+                    compact_float(self.cell_height),
+                    compact_float(self.cell_width),
+                    compact_float(self.cell_scale),
+                );
+                self.write_bytes(reply.as_bytes());
+            }
+            Iterm2Event::StealFocus => {
+                cx.activate(true);
+            }
+            Iterm2Event::ReportVariable(name) => {
+                let value: Option<String> = match name.as_str() {
+                    "session.name" => Some(self.display_title()),
+                    "session.path" => self.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    "session.columns" => Some(self.cols.to_string()),
+                    "session.rows" => Some(self.rows.to_string()),
+                    "session.width" => Some((self.cols as f32 * self.cell_width).round().to_string()),
+                    "session.height" => Some((self.rows as f32 * self.cell_height).round().to_string()),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    let reply = format!(
+                        "\x1b]1337;ReportVariable={}\x1b\\",
+                        STANDARD.encode(value.as_bytes())
+                    );
+                    self.write_bytes(reply.as_bytes());
+                }
+            }
             Iterm2Event::CopyCaptureComplete { name: _, text } => {
                 let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
                 cx.write_to_clipboard(ClipboardItem::new_string(normalized));
@@ -616,6 +682,13 @@ impl TerminalSession {
                         }
                     }
                 }
+                RioEvent::ProgressReport(report) => {
+                    self.progress = if matches!(report.state, ProgressState::Remove) {
+                        None
+                    } else {
+                        Some(Progress { state: report.state, percent: report.progress })
+                    };
+                }
                 RioEvent::Bell(_) => {
                     self.bell_count += 1;
                 }
@@ -650,11 +723,12 @@ impl TerminalSession {
     // Geometry
     // ------------------------------------------------------------------
 
-    pub fn resize(&mut self, cols: usize, rows: usize, cell_w: f32, cell_h: f32) {
+    pub fn resize(&mut self, cols: usize, rows: usize, cell_w: f32, cell_h: f32, scale: f32) {
         let cols = cols.max(2);
         let rows = rows.max(1);
         let cell_w = cell_w.max(1.0);
         let cell_h = cell_h.max(1.0);
+        self.cell_scale = scale.max(1.0);
         if cols == self.cols
             && rows == self.rows
             && (cell_w - self.cell_width).abs() < 0.01
@@ -1067,6 +1141,51 @@ impl Drop for TerminalSession {
             let _ = child.wait();
         }
     }
+}
+
+/// Parse an iTerm2 color value (`RRGGBB`, `RGB`, `cs:RRGGBB`, `i:N`).
+fn parse_color_value(value: &str, theme: &Theme) -> Option<Rgb> {
+    let value = value.trim();
+    if let Some(rest) = value.strip_prefix("i:") {
+        let index = rest.split('@').next()?.parse::<u8>().ok()?;
+        return Some(theme.indexed(index));
+    }
+    let hex = match value.split_once(':') {
+        Some((cs, rest)) if matches!(cs, "srgb" | "rgb" | "p3") => rest,
+        Some(_) => return None,
+        None => value,
+    };
+    let hex = hex.trim_start_matches('#');
+    let hex = hex.trim();
+    if hex.len() == 3 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        let mut expanded = String::with_capacity(6);
+        for c in hex.chars() {
+            expanded.push(c);
+            expanded.push(c);
+        }
+        return parse_color_value(&expanded, theme);
+    }
+    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        return Some(Rgb::new(r, g, b));
+    }
+    None
+}
+
+/// Format a float like iTerm2's compact float (17.50 -> "17.5", 2.00 -> "2").
+fn compact_float(value: f32) -> String {
+    let mut s = format!("{value:.2}");
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    s
 }
 
 fn make_size(cols: usize, rows: usize, cell_w: f32, cell_h: f32) -> CrosswordsSize {

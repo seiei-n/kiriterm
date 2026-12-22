@@ -61,6 +61,14 @@ pub enum Iterm2Event {
         name: String,
         text: String,
     },
+    /// `SetColors=key=value,key=value,...`
+    SetColors(Vec<(String, String)>),
+    /// `ReportCellSize`
+    ReportCellSize,
+    /// `StealFocus`
+    StealFocus,
+    /// `ReportVariable=<base64 name>`
+    ReportVariable(String),
     /// `AddAnnotation` / `AddHiddenAnnotation`.
     AddAnnotation {
         message: String,
@@ -365,6 +373,32 @@ impl Iterm2Filter {
                         segments,
                         Iterm2Event::CopyCaptureComplete { name: capture.name, text },
                     );
+                }
+            }
+            b"SetColors" => {
+                let text = String::from_utf8_lossy(value);
+                let mut pairs = Vec::new();
+                for part in text.split(',') {
+                    let part = part.trim();
+                    if let Some((k, v)) = part.split_once('=') {
+                        let k = k.trim();
+                        let v = v.trim();
+                        if !k.is_empty() && !v.is_empty() {
+                            pairs.push((k.to_string(), v.to_string()));
+                        }
+                    }
+                }
+                if !pairs.is_empty() {
+                    push_event(bytes, segments, Iterm2Event::SetColors(pairs));
+                }
+            }
+            b"ReportCellSize" => push_event(bytes, segments, Iterm2Event::ReportCellSize),
+            b"StealFocus" => push_event(bytes, segments, Iterm2Event::StealFocus),
+            b"ReportVariable" => {
+                if let Ok(decoded) = STANDARD.decode(trim_ascii(value)) {
+                    if let Ok(name) = String::from_utf8(decoded) {
+                        push_event(bytes, segments, Iterm2Event::ReportVariable(name));
+                    }
                 }
             }
             b"AddAnnotation" | b"AddHiddenAnnotation" | b"AddNote" | b"AddHiddenNote" => {
@@ -722,6 +756,33 @@ mod tests {
                     y: None,
                     hidden: false,
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_set_colors_and_reports() {
+        let mut f = Iterm2Filter::new();
+        let _ = run(
+            &mut f,
+            &[
+                b"\x1b]1337;SetColors=fg=ff0000,bg=001122,curbg=i:3\x07",
+                b"\x1b]1337;ReportCellSize\x07",
+                b"\x1b]1337;StealFocus\x07",
+                b"\x1b]1337;ReportVariable=c2Vzc2lvbi5uYW1l\x07",
+            ],
+        );
+        assert_eq!(
+            f.events,
+            vec![
+                Iterm2Event::SetColors(vec![
+                    ("fg".into(), "ff0000".into()),
+                    ("bg".into(), "001122".into()),
+                    ("curbg".into(), "i:3".into()),
+                ]),
+                Iterm2Event::ReportCellSize,
+                Iterm2Event::StealFocus,
+                Iterm2Event::ReportVariable("session.name".into()),
             ]
         );
     }

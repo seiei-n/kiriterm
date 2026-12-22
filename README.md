@@ -56,6 +56,9 @@ GPUI 製のターミナルは既に複数ありますが、**iTerm2 固有プロ
 | OSC 1337 `HighlightCursorLine=yes/no` | ✅ カーソル行ハイライト |
 | OSC 1337 `CursorShape=n` | ✅ ブロック / バー / 下線 |
 | OSC 1337 `Capabilities` (Feature Reporting) | ✅ `TERM_FEATURES` も設定 |
+| OSC 1337 `SetColors=key=value,...` | ✅ fg / bg / bold / curbg / curfg / selbg / selfg / black〜br_white（`RRGGBB`・`RGB`・`cs:...`・`i:N`）、`tab=` でタブ色（`default` で解除） |
+| OSC 1337 `ReportCellSize` / `ReportVariable` / `StealFocus` | ✅ セルサイズ・主要セッション変数（name/path/columns/rows/width/height）を応答、フォーカス要求 |
+| OSC 9;4 進捗バー | ✅ タブ下部に進捗バー表示（通常 / エラー赤 / 一時停止黄 / 不定） |
 | OSC 133 シェル統合 `A` / `B` / `C` / `D[;exit]` | ✅ プロンプトマーク・終了コード・プロンプトジャンプ |
 | OSC 9 / OSC 777 デスクトップ通知 | ✅ 受信（ログ出力） |
 | `.itermcolors` カラープリセット読み込み | ✅ `--theme path.itermcolors` または設定 |
@@ -189,10 +192,10 @@ assets/               アプリアイコン (icon-1024.png / AppIcon.icns)
   CSI u でエンコードします。
 
 ## テスト
-`cargo test` で 39 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
+`cargo test` で 41 件のテストを実行します。OSC 1337 フィルタの分割読み取り・マルチパート結合・順序保持、
 `.itermcolors` パース、設定パース、キーエンコード（iTerm2 キーマップ / Kitty プロトコル）、シェル統合スクリプトに加え、
 GPUI のテストウィンドウ上で実際にキー入力をシミュレートして PTY への入力・エコー・タブ操作・IME の未確定/確定・
 ブラケットペースト、特殊キー（Cmd+←/→、Option+←、Ctrl+Space、矢印、Shift+Tab、Backspace、UTF-8）の
 PTY 到達、検索（ヒストリ全体のマッチ・スクロール・前後移動・無効な正規表現・IME 検索）を検証する
 E2E テスト、分割ペイン（作成・入力の振り分け・フォーカス移動・閉じる・終了ペインの自動除去）、
-選択時自動コピー、右クリックメニュー、カーソル点滅、`CopyToClipboard`/`EndCopy`、注釈、スクロールバードラッグ、分割罫線のドラッグリサイズを含みます。
+選択時自動コピー、右クリックメニュー、カーソル点滅、`CopyToClipboard`/`EndCopy`、注釈、スクロールバードラッグ、分割罫線のドラッグリサイズ、`SetColors`・セルサイズ/変数レポート・進捗バーを含みます。

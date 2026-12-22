@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::shell_integration::{self, Installed};
 use crate::term::input::InputOptions;
 use crate::term::{self, CellMetrics, SearchMatch, SpawnOptions, TerminalSession, render};
-use crate::theme::Theme;
+use crate::theme::{Rgb, Theme};
 use crate::{
     ClearBuffer, ClosePane, CloseTab, Copy, DecreaseFontSize, Find, IncreaseFontSize, NewTab,
     NextPane, NextTab, Paste, PreviousPane, PreviousTab, ResetFontSize, SplitDown, SplitRight,
@@ -1516,16 +1516,18 @@ impl AppView {
 
     fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
-        let tabs: Vec<(String, bool)> = self
+        let tabs: Vec<(String, bool, Option<crate::term::Progress>, Option<Rgb>)> = self
             .tabs
             .iter()
             .enumerate()
             .map(|(i, tab)| {
-                let mut title = tab.active_session().read(cx).display_title();
+                let session = tab.active_session();
+                let session = session.read(cx);
+                let mut title = session.display_title();
                 if tab.panes.len() > 1 {
                     title = format!("{title} ({})", tab.panes.len());
                 }
-                (title, i == self.active)
+                (title, i == self.active, session.progress, session.tab_color)
             })
             .collect();
 
@@ -1540,12 +1542,40 @@ impl AppView {
             .bg(rgb(theme.tab_bar_background.to_hex()))
             .text_sm();
 
-        for (i, (title, active)) in tabs.into_iter().enumerate() {
-            let bg = if active { theme.tab_active_background } else { theme.tab_inactive_background };
+        for (i, (title, active, progress, tab_color)) in tabs.into_iter().enumerate() {
+            let bg = tab_color.unwrap_or(if active { theme.tab_active_background } else { theme.tab_inactive_background });
             let fg = if active { theme.tab_text } else { theme.tab_inactive_text };
             let close_fg = theme.tab_inactive_text;
-            let tab = div()
+            let progress_bar = progress.map(|progress| {
+                use rio_vt::event::ProgressState;
+                let (frac, color) = match progress.state {
+                    ProgressState::Remove => return div().into_any_element(),
+                    ProgressState::Set => (
+                        progress.percent.unwrap_or(0).min(100) as f32 / 100.0,
+                        theme.mark_prompt,
+                    ),
+                    ProgressState::Error => (
+                        progress.percent.unwrap_or(100).min(100) as f32 / 100.0,
+                        theme.ansi[1],
+                    ),
+                    ProgressState::Pause => (
+                        progress.percent.unwrap_or(100).min(100) as f32 / 100.0,
+                        theme.ansi[3],
+                    ),
+                    ProgressState::Indeterminate => (1.0, theme.mark_prompt),
+                };
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .h(px(2.0))
+                    .w(relative(frac.max(0.03)))
+                    .bg(rgb(color.to_hex()))
+                    .into_any_element()
+            });
+            let mut tab = div()
                 .id(("tab", i))
+                .relative()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1573,6 +1603,9 @@ impl AppView {
                         }))
                         .child("×"),
                 );
+            if let Some(bar_el) = progress_bar {
+                tab = tab.child(bar_el);
+            }
             bar = bar.child(tab);
         }
 
@@ -2084,7 +2117,13 @@ impl AppView {
                     }
                 });
                 canvas_session.update(cx, |s, cx| {
-                    s.resize(cols, rows, f32::from(metrics.width), f32::from(metrics.height));
+                    s.resize(
+                        cols,
+                        rows,
+                        f32::from(metrics.width),
+                        f32::from(metrics.height),
+                        metrics.scale,
+                    );
                     render::paint_terminal(
                         s,
                         inner,
@@ -2451,6 +2490,9 @@ impl EntityInputHandler for AppView {
 #[cfg(test)]
 mod tests {
     use super::{AppView, CliOptions, SplitDir};
+    use crate::term::Progress;
+    use crate::theme::Rgb;
+    use rio_vt::event::ProgressState;
     use gpui::{
         AppContext, Entity, EntityInputHandler, Modifiers, MouseButton, TestAppContext,
         VisualTestContext, WindowOptions, point, px,
@@ -3362,6 +3404,90 @@ mod tests {
             b0b.size.width > b0.size.width && b1b.size.width < b1.size.width,
             "panes should resize after the drag"
         );
+    }
+
+    #[gpui::test]
+    async fn osc1337_setcolors_reports_and_progress(cx: &mut TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        cx.executor().allow_parking();
+        cx.update(|cx| crate::app::bind_keys(cx));
+        let cli = test_cli_with(vec!["/bin/sh", "-c", "stty -echo -icanon min 1 time 0; cat -v"]);
+        let window = cx
+            .update(|cx| {
+                cx.open_window(WindowOptions::default(), |window, cx| {
+                    let view = cx.new(|cx| AppView::new(cli, window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut vcx).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            let session = view.read(cx).tabs[0].active_session();
+            session.update(cx, |session, cx| {
+                session.feed(
+                    b"\x1b]1337;SetColors=fg=ff0000,bg=001122,black=102030,curbg=i:3,tab=336699\x07",
+                    cx,
+                );
+                session.feed(b"\x1b]9;4;1;42\x07", cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let (overrides, tab_color, progress) = view.read_with(&vcx, |view, cx| {
+            let session = view.tabs[0].active_session();
+            let session = session.read(cx);
+            (
+                session.color_overrides.clone(),
+                session.tab_color,
+                session.progress,
+            )
+        });
+        assert_eq!(overrides.get("fg"), Some(&Rgb::new(255, 0, 0)));
+        assert_eq!(overrides.get("bg"), Some(&Rgb::new(0, 17, 34)));
+        assert_eq!(overrides.get("black"), Some(&Rgb::new(0x10, 0x20, 0x30)));
+        assert_eq!(overrides.get("curbg"), Some(&Rgb::new(0xc7, 0xc4, 0x00)));
+        assert_eq!(tab_color, Some(Rgb::new(0x33, 0x66, 0x99)));
+        assert_eq!(
+            progress,
+            Some(Progress { state: ProgressState::Set, percent: Some(42) })
+        );
+
+        // Reset tab color and clear progress.
+        vcx.update(|_, cx| {
+            let session = view.read(cx).tabs[0].active_session();
+            session.update(cx, |session, cx| {
+                session.feed(b"\x1b]1337;SetColors=tab=default\x07", cx);
+                session.feed(b"\x1b]9;4;0\x07", cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let (tab_color, progress) = view.read_with(&vcx, |view, cx| {
+            let session = view.tabs[0].active_session();
+            let session = session.read(cx);
+            (session.tab_color, session.progress)
+        });
+        assert_eq!(tab_color, None);
+        assert_eq!(progress, None);
+
+        // ReportCellSize / ReportVariable replies reach the PTY (cat -v shows them).
+        vcx.update(|_, cx| {
+            let session = view.read(cx).tabs[0].active_session();
+            session.update(cx, |session, cx| {
+                session.feed(b"\x1b]1337;ReportCellSize\x07", cx);
+                session.feed(b"\x1b]1337;ReportVariable=c2Vzc2lvbi5jb2x1bW5z\x07", cx);
+                session.feed(b"\x1b]1337;StealFocus\x07", cx);
+            });
+        });
+        let text = wait_for(&view, &mut vcx, "ReportVariable=");
+        assert!(text.contains("ReportCellSize="), "screen was:\n{text}");
+        assert!(text.contains("ReportVariable="), "screen was:\n{text}");
     }
 
     #[gpui::test]

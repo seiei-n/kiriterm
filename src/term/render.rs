@@ -1,6 +1,7 @@
 //! GPUI painting of a terminal session: cell grid, text runs, cursor,
 //! selection, iTerm2/Sixel/Kitty graphics, prompt marks and scrollbar.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
@@ -36,11 +37,12 @@ struct Palette {
     bold: Rgb,
     ansi: [Rgb; 16],
     selection: Hsla,
+    selected_text: Option<Rgb>,
     cursor_line: Hsla,
 }
 
 impl Palette {
-    fn new(theme: &Theme, overrides: &TermColors) -> Self {
+    fn new(theme: &Theme, overrides: &TermColors, custom: &HashMap<String, Rgb>) -> Self {
         let mut palette = Self {
             fg: theme.foreground,
             bg: theme.background,
@@ -49,8 +51,41 @@ impl Palette {
             bold: theme.bold,
             ansi: theme.ansi,
             selection: Hsla { a: 0.45, ..hsla(theme.selection) },
+            selected_text: Some(theme.selected_text),
             cursor_line: Hsla { a: 0.08, ..hsla(theme.foreground) },
         };
+        // Runtime OSC 1337;SetColors overrides.
+        for (key, color) in custom {
+            let color = *color;
+            match key.as_str() {
+                "fg" => palette.fg = color,
+                "bg" => palette.bg = color,
+                "bold" => palette.bold = color,
+                "curbg" | "cursor" => palette.cursor = color,
+                "curfg" | "cursor_text" => palette.cursor_text = color,
+                "selbg" | "selection" => {
+                    palette.selection = Hsla { a: 0.45, ..hsla(color) };
+                }
+                "selfg" | "selected_text" => palette.selected_text = Some(color),
+                "black" => palette.ansi[0] = color,
+                "red" => palette.ansi[1] = color,
+                "green" => palette.ansi[2] = color,
+                "yellow" => palette.ansi[3] = color,
+                "blue" => palette.ansi[4] = color,
+                "magenta" => palette.ansi[5] = color,
+                "cyan" => palette.ansi[6] = color,
+                "white" => palette.ansi[7] = color,
+                "br_black" => palette.ansi[8] = color,
+                "br_red" => palette.ansi[9] = color,
+                "br_green" => palette.ansi[10] = color,
+                "br_yellow" => palette.ansi[11] = color,
+                "br_blue" => palette.ansi[12] = color,
+                "br_magenta" => palette.ansi[13] = color,
+                "br_cyan" => palette.ansi[14] = color,
+                "br_white" => palette.ansi[15] = color,
+                _ => {}
+            }
+        }
         let get = |index: usize| {
             overrides[index].map(|arr| {
                 let c = ColorRgb::from_color_arr(arr);
@@ -249,7 +284,7 @@ pub fn paint_terminal(
         return;
     }
 
-    let palette = Palette::new(&theme, session.term.colors());
+    let palette = Palette::new(&theme, session.term.colors(), &session.color_overrides);
 
     let mut rows: Vec<Row<Square>> = Vec::new();
     let mut row_styles: Vec<Vec<Style>> = Vec::new();
@@ -365,6 +400,9 @@ pub fn paint_terminal(
             let selected = selection_range.is_some_and(|s| s.contains(cell_pos));
             if selected {
                 bg = Some(palette.selection);
+                if let Some(st) = palette.selected_text {
+                    fg = hsla(st);
+                }
             }
             if let Some((_, _, is_current)) = search_rows[row_idx]
                 .iter()
