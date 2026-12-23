@@ -265,6 +265,7 @@ pub struct SearchOverlay<'a> {
 #[allow(clippy::too_many_arguments)]
 pub fn paint_terminal(
     session: &mut TerminalSession,
+    outer_bounds: Bounds<Pixels>,
     bounds: Bounds<Pixels>,
     metrics: CellMetrics,
     font_family: &SharedString,
@@ -272,6 +273,7 @@ pub fn paint_terminal(
     preedit: Option<&str>,
     search: Option<SearchOverlay<'_>>,
     hovered_annotation: Option<usize>,
+    hovered_link: Option<&[(usize, usize, usize)]>,
     background_alpha: f32,
     inactive_dim: f32,
     focused: bool,
@@ -283,7 +285,9 @@ pub fn paint_terminal(
         a: background_alpha.clamp(0.0, 1.0),
         ..hsla(theme.background)
     };
-    window.paint_quad(fill(bounds, background));
+    // Fill the full outer pane bounds (including the inner padding margin) so
+    // the edges of the terminal never show a transparent gap.
+    window.paint_quad(fill(outer_bounds, background));
 
     if let Some(error) = session.error.clone() {
         paint_message(&error, bounds, metrics, hsla(theme.ansi[1]), window, cx);
@@ -736,6 +740,24 @@ pub fn paint_terminal(
         }
     }
 
+    // Cmd+Hover underline for clickable URLs and file:line targets.
+    if let Some(spans) = hovered_link {
+        let color = hsla(theme.mark_prompt);
+        for &(row, start_col, end_col) in spans {
+            if row >= session.rows || end_col <= start_col {
+                continue;
+            }
+            let underline = Bounds::new(
+                point(
+                    origin.x + px(start_col as f32 * cell_w),
+                    origin.y + px(row as f32 * cell_h + (cell_h - 1.5).max(0.0)),
+                ),
+                size(px((end_col - start_col) as f32 * cell_w), px(1.5)),
+            );
+            window.paint_quad(fill(underline, color));
+        }
+    }
+
     // Inline command-block execution duration & exit-status badges (OSC 133).
     for block in &session.command_blocks {
         let Some(duration_ms) = block.duration_ms else {
@@ -814,7 +836,7 @@ pub fn paint_terminal(
             l: 0.0,
             a: inactive_dim.clamp(0.0, 0.75),
         };
-        window.paint_quad(fill(bounds, dim_color));
+        window.paint_quad(fill(outer_bounds, dim_color));
     }
 }
 

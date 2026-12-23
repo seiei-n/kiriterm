@@ -46,6 +46,9 @@ actions!(
         OpenCommandPalette,
         OpenSettings,
         CheckForUpdates,
+        MinimizeWindow,
+        ZoomWindow,
+        ToggleFullScreen,
         Quit,
     ]
 );
@@ -66,6 +69,7 @@ pub fn open_saved_window(saved: SavedWindow, cli: CliOptions, cx: &mut App) {
             appears_transparent: true,
             traffic_light_position: Some(point(px(12.0), px(12.0))),
         }),
+        app_owns_titlebar_drag: true,
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {
@@ -110,6 +114,7 @@ pub fn open_terminal_window(cli: CliOptions, cx: &mut App) {
             appears_transparent: true,
             traffic_light_position: Some(point(px(12.0), px(12.0))),
         }),
+        app_owns_titlebar_drag: true,
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {
@@ -382,6 +387,12 @@ fn main() {
                 MenuItem::action("Increase Font Size", IncreaseFontSize),
                 MenuItem::action("Decrease Font Size", DecreaseFontSize),
                 MenuItem::action("Reset Font Size", ResetFontSize),
+            ]),
+            Menu::new("Window").items([
+                MenuItem::action("Minimize", MinimizeWindow),
+                MenuItem::action("Zoom", ZoomWindow),
+                MenuItem::separator(),
+                MenuItem::action("Toggle Full Screen", ToggleFullScreen),
             ]),
         ]);
 

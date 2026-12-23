@@ -31,9 +31,9 @@ use crate::term::{self, CellMetrics, ClickTarget, SpawnOptions, TerminalSession}
 use crate::theme::Theme;
 use crate::{
     ClearBuffer, ClosePane, CloseTab, Copy, CopyLastOutput, DecreaseFontSize, Find,
-    IncreaseFontSize, NewTab, NewWindow, NextPane, NextTab, OpenCommandPalette, OpenSettings,
-    Paste, PreviousPane, PreviousTab, ResetFontSize, SplitDown, SplitRight, ToggleSidebar,
-    ZoomPane,
+    IncreaseFontSize, MinimizeWindow, NewTab, NewWindow, NextPane, NextTab, OpenCommandPalette,
+    OpenSettings, Paste, PreviousPane, PreviousTab, ResetFontSize, SplitDown, SplitRight,
+    ToggleFullScreen, ToggleSidebar, ZoomPane, ZoomWindow,
 };
 use crate::updater::UpdateStatus;
 
@@ -211,6 +211,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-enter", ZoomPane, None),
         KeyBinding::new("cmd-[", PreviousPane, None),
         KeyBinding::new("cmd-]", NextPane, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
     ]);
 }
 
@@ -239,6 +241,8 @@ pub struct AppView {
     context_menu: Option<ContextMenuState>,
     /// (pane id, annotation index) under the pointer.
     hovered_annotation: Option<(usize, usize)>,
+    /// (pane id, visible `(row, start_col, end_col)` spans) under Cmd+Hover.
+    hovered_link: Option<(usize, Vec<(usize, usize, usize)>)>,
     /// Pane whose scrollbar thumb is being dragged.
     scrollbar_drag: Option<usize>,
     /// In-progress divider drag (split resizing).
@@ -379,6 +383,7 @@ impl AppView {
             palette: None,
             context_menu: None,
             hovered_annotation: None,
+            hovered_link: None,
             scrollbar_drag: None,
             divider_drag: None,
             last_title: String::new(),
@@ -1509,6 +1514,25 @@ impl AppView {
     fn act_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
         self.cycle_tab(1, window, cx);
     }
+    fn act_minimize_window(
+        &mut self,
+        _: &MinimizeWindow,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        window.minimize_window();
+    }
+    fn act_zoom_window(&mut self, _: &ZoomWindow, window: &mut Window, _cx: &mut Context<Self>) {
+        window.zoom_window();
+    }
+    fn act_toggle_fullscreen(
+        &mut self,
+        _: &ToggleFullScreen,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        window.toggle_fullscreen();
+    }
 
     // ------------------------------------------------------------------
     // Keyboard
@@ -1578,12 +1602,17 @@ impl AppView {
         // Keys bound as app actions are handled by their action handlers;
         // ignore them here so nothing is sent to the PTY twice, but mark the
         // event handled so AppKit doesn't fall through to its own shortcuts.
+        if m.platform && m.control && !m.alt && !m.shift && key == "f" {
+            cx.stop_propagation();
+            return;
+        }
         if m.platform && !m.control && !m.alt {
             match (key, m.shift) {
                 ("n", false) | ("t", false) | ("w", _) | ("c", _) | ("v", false)
                 | ("k", false) | ("f", false) | ("d", _) | (",", false) | ("=", _)
                 | ("+", _) | ("-", false) | ("0", false) | ("[", _) | ("]", _)
-                | ("p", true) | ("b", true) | ("enter", true) | ("return", true) => {
+                | ("m", false) | ("p", true) | ("b", true) | ("enter", true)
+                | ("return", true) => {
                     cx.stop_propagation();
                     return;
                 }
@@ -1816,8 +1845,11 @@ impl AppView {
         if event.button == MouseButton::Left && event.modifiers.platform {
             let target = session.read(cx).target_at(event.position, bounds);
             if let Some(target) = target {
+                cx.stop_propagation();
                 match target {
-                    ClickTarget::Url(url) => cx.open_url(&url),
+                    ClickTarget::Url(url) => {
+                        crate::macos::open_url(&url);
+                    }
                     ClickTarget::File { path, line, col } => {
                         crate::macos::open_file_in_editor(
                             &path,
@@ -1896,6 +1928,21 @@ impl AppView {
                 self.hovered_annotation = new_hover;
                 cx.notify();
             }
+            let new_link = if event.modifiers.platform {
+                session
+                    .read(cx)
+                    .target_span_at(event.position, bounds)
+                    .map(|(_, spans)| (pane_id, spans))
+            } else {
+                None
+            };
+            if self.hovered_link != new_link {
+                self.hovered_link = new_link;
+                cx.notify();
+            }
+        } else if self.hovered_link.is_some() {
+            self.hovered_link = None;
+            cx.notify();
         }
         session.update(cx, |s, cx| {
             if s.mouse_move(event.position, bounds, event.pressed_button, event.modifiers) {
@@ -2009,6 +2056,12 @@ impl Render for AppView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _window, cx| {
+                if !event.modifiers.platform && this.hovered_link.is_some() {
+                    this.hovered_link = None;
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .on_action(cx.listener(Self::act_new_tab))
@@ -2033,6 +2086,9 @@ impl Render for AppView {
             .on_action(cx.listener(Self::act_open_palette))
             .on_action(cx.listener(Self::act_open_settings))
             .on_action(cx.listener(Self::act_check_for_updates))
+            .on_action(cx.listener(Self::act_minimize_window))
+            .on_action(cx.listener(Self::act_zoom_window))
+            .on_action(cx.listener(Self::act_toggle_fullscreen))
             .child(tab_bar)
             .child(
                 div()
@@ -2049,8 +2105,10 @@ impl Render for AppView {
                             .flex()
                             .flex_col()
                             .flex_1()
+                            .h_full()
                             .min_w_0()
                             .min_h_0()
+                            .overflow_hidden()
                             .child(terminal)
                             .children(search_bar)
                             .children(toast),

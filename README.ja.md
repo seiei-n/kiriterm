@@ -266,7 +266,7 @@ default_directory = "~/src"
 ## 開発・構成
 
 ```sh
-cargo test   # ユニット・GPUI E2E・実 tmux 統合テスト（70 件）
+cargo test   # ユニット・GPUI E2E・実 tmux 統合テスト（75 件）
 ```
 
 <details>

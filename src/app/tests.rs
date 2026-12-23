@@ -2090,3 +2090,197 @@ fn parse_file_target_resolves_relative_path_line_and_col() {
         None
     );
 }
+
+#[test]
+fn find_url_at_handles_punctuation_box_borders_and_shortcuts() {
+    // Japanese parens + trailing punctuation.
+    let jp = "公開URL（https://github.com/seiei-n/kiriterm/releases/tag/v0.3.0）です";
+    let idx = jp[..jp.find("https://").unwrap()].chars().count() + 10;
+    let (url, _, _) = crate::term::find_url_at(jp, idx).expect("should match URL in Japanese parens");
+    assert_eq!(url, "https://github.com/seiei-n/kiriterm/releases/tag/v0.3.0");
+
+    // Box-drawing border and backticks.
+    let boxed = "│`https://example.com/a?x=1&y=2`│";
+    let idx = boxed[..boxed.find("https://").unwrap()].chars().count() + 5;
+    let (url, _, _) = crate::term::find_url_at(boxed, idx).expect("should match URL in box/backticks");
+    assert_eq!(url, "https://example.com/a?x=1&y=2");
+
+    // Balanced parentheses preserved (Wikipedia style), unmatched trailing ')' trimmed.
+    let wiki = "(see https://en.wikipedia.org/wiki/Rust_(programming_language)).";
+    let idx = wiki[..wiki.find("https://").unwrap()].chars().count() + 12;
+    let (url, _, _) = crate::term::find_url_at(wiki, idx).expect("should preserve balanced parens");
+    assert_eq!(url, "https://en.wikipedia.org/wiki/Rust_(programming_language)");
+
+    // www. and localhost:port shortcuts.
+    let www = "visit www.example.com/docs today";
+    let idx = www.find("www.").unwrap() + 3;
+    let (url, _, _) = crate::term::find_url_at(www, idx).expect("should match www.");
+    assert_eq!(url, "https://www.example.com/docs");
+
+    let local = "listening on localhost:3000/api/health!";
+    let idx = local.find("localhost:").unwrap() + 4;
+    let (url, _, _) = crate::term::find_url_at(local, idx).expect("should match localhost:port");
+    assert_eq!(url, "http://localhost:3000/api/health");
+
+    // UTF-8 percent encoding for macOS open.
+    assert_eq!(
+        crate::macos::sanitize_url_for_open("https://ja.wikipedia.org/wiki/霧?q=a%20b"),
+        "https://ja.wikipedia.org/wiki/%E9%9C%A7?q=a%20b"
+    );
+}
+
+#[gpui::test]
+async fn target_span_at_resolves_soft_wrapped_url_across_rows(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cx.executor().allow_parking();
+    let window = cx
+        .update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                view.update(cx, |view, cx| view.start(window, cx));
+                view
+            })
+        })
+        .await
+        .unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let view = window.root(&mut vcx).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    vcx.run_until_parked();
+
+    let long_url = "https://github.com/seiei-n/kiriterm/releases/tag/v0.3.0-long-url";
+    let (r1, r2) = view.update(&mut vcx, |view, cx| {
+        let session = view.tabs[0].active_session();
+        session.update(cx, |s, cx| {
+            s.resize(30, 10, 10.0, 20.0, 1.0);
+            s.feed(format!("\x1b[2J\x1b[H{long_url}").as_bytes(), cx);
+        });
+        let bounds = gpui::Bounds::new(point(px(0.0), px(0.0)), gpui::size(px(300.0), px(200.0)));
+        let s = session.read(cx);
+        // Click row 0, col 5 (first wrapped line) and row 1, col 5 (second wrapped line).
+        let t1 = s.target_span_at(point(px(55.0), px(10.0)), bounds);
+        let t2 = s.target_span_at(point(px(55.0), px(30.0)), bounds);
+        (t1, t2)
+    });
+
+    let (t1, spans1) = r1.expect("row 0 click should resolve full wrapped URL");
+    let (t2, spans2) = r2.expect("row 1 click should resolve full wrapped URL");
+    assert_eq!(t1, crate::term::ClickTarget::Url(long_url.to_string()));
+    assert_eq!(t2, crate::term::ClickTarget::Url(long_url.to_string()));
+    assert!(spans1.len() >= 2, "wrapped URL should span multiple rows: {spans1:?}");
+    assert_eq!(spans1, spans2);
+}
+
+#[gpui::test]
+async fn vertical_sidebar_resizes_terminal_width_and_cols(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cx.executor().allow_parking();
+    cx.update(|cx| crate::app::bind_keys(cx));
+    let window = cx
+        .update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        gpui::size(px(1000.0), px(680.0)),
+                    ))),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                    view.update(cx, |view, cx| view.start(window, cx));
+                    view
+                },
+            )
+        })
+        .await
+        .unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let view = window.root(&mut vcx).unwrap();
+    let _ = vcx.refresh();
+    vcx.run_until_parked();
+
+    let (width_closed, cols_closed) = view.read_with(&vcx, |view, cx| {
+        let pane_id = view.tabs[0].active_pane;
+        let w = f32::from(view.pane_bounds(pane_id).size.width);
+        let cols = view.tabs[0].active_session().read(cx).cols;
+        (w, cols)
+    });
+
+    // Open vertical sidebar (220px wide): terminal bounds and cols must shrink.
+    vcx.simulate_keystrokes("cmd-shift-b");
+    let _ = vcx.refresh();
+    vcx.run_until_parked();
+
+    let (width_open, cols_open) = view.read_with(&vcx, |view, cx| {
+        let pane_id = view.tabs[0].active_pane;
+        let w = f32::from(view.pane_bounds(pane_id).size.width);
+        let cols = view.tabs[0].active_session().read(cx).cols;
+        (w, cols)
+    });
+
+    assert!(
+        width_open < width_closed - 200.0,
+        "terminal width should shrink by ~220px when sidebar opens: closed={width_closed}, open={width_open}"
+    );
+    assert!(
+        cols_open < cols_closed,
+        "terminal cols should shrink when sidebar opens: closed={cols_closed}, open={cols_open}"
+    );
+
+    // Close sidebar: width and cols should restore.
+    vcx.simulate_keystrokes("cmd-shift-b");
+    let _ = vcx.refresh();
+    vcx.run_until_parked();
+
+    let (width_restored, cols_restored) = view.read_with(&vcx, |view, cx| {
+        let pane_id = view.tabs[0].active_pane;
+        let w = f32::from(view.pane_bounds(pane_id).size.width);
+        let cols = view.tabs[0].active_session().read(cx).cols;
+        (w, cols)
+    });
+    assert!((width_restored - width_closed).abs() < 2.0);
+    assert_eq!(cols_restored, cols_closed);
+}
+
+#[gpui::test]
+async fn streaming_japanese_utf8_split_across_chunks_never_corrupts(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    cx.executor().allow_parking();
+    let window = cx
+        .update(|cx| {
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let view = cx.new(|cx| AppView::new(test_cli(), window, cx));
+                view.update(cx, |view, cx| view.start(window, cx));
+                view
+            })
+        })
+        .await
+        .unwrap();
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    let view = window.root(&mut vcx).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    vcx.run_until_parked();
+
+    let sample = "日本語のストリーミング表示テスト：漢字・ひらがな・カタカナ・絵文字🚀";
+    let payload = format!("\x1b[2J\x1b[H\x1b[38;2;200;220;255m{sample}\x1b[0m");
+    view.update(&mut vcx, |view, cx| {
+        let session = view.tabs[0].active_session();
+        session.update(cx, |s, cx| {
+            s.resize(100, 10, 10.0, 20.0, 1.0);
+            // Feed 2 bytes at a time so every 3-byte Japanese character is split.
+            for chunk in payload.as_bytes().chunks(2) {
+                s.feed(chunk, cx);
+            }
+        });
+    });
+    let screen = screen_text(&view, &mut vcx);
+    assert!(
+        !screen.contains('\u{FFFD}'),
+        "screen must not contain U+FFFD replacement chars:\n{screen}"
+    );
+    assert!(
+        screen.contains(sample),
+        "screen should preserve complete Japanese text:\n{screen}"
+    );
+}

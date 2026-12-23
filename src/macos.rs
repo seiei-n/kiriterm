@@ -92,6 +92,72 @@ pub fn send_notification(title: &str, body: &str) {
     imp::send_notification(title, body);
 }
 
+/// Percent-encode non-ASCII bytes and unsafe ASCII characters while keeping
+/// valid RFC 3986 URL syntax and existing `%XX` escapes intact so macOS `open`
+/// and `NSURL` reliably accept IRIs (e.g. URLs containing Japanese paths).
+pub fn sanitize_url_for_open(url: &str) -> String {
+    let bytes = url.as_bytes();
+    let mut out = String::with_capacity(url.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1] as char);
+            out.push(bytes[i + 2] as char);
+            i += 3;
+            continue;
+        }
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.' | b'_' | b'~' | b':' | b'/' | b'?' | b'#' | b'[' | b']' | b'@'
+                    | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';'
+                    | b'='
+            );
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Open a URL in the user's default macOS browser using `/usr/bin/open`
+/// (LaunchServices), avoiding `NSURL::URLWithString` silently rejecting IRIs or
+/// unescaped query characters.
+pub fn open_url(url: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let sanitized = sanitize_url_for_open(url.trim());
+    if sanitized.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg(&sanitized)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        #[cfg(not(target_os = "macos"))]
+        let _ = std::process::Command::new("xdg-open")
+            .arg(&sanitized)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    });
+}
+
 /// Open a local file (optionally at `line` and `col`) in the user's preferred
 /// code editor, falling back to `zed` / `cursor` / `code` / macOS `open`.
 pub fn open_file_in_editor(
@@ -115,8 +181,7 @@ pub fn open_file_in_editor(
         let candidate = editor.or_else(|| {
             ["zed", "cursor", "code", "windsurf", "subl"]
                 .into_iter()
-                .find(|bin| which_exists(bin))
-                .map(str::to_string)
+                .find_map(|bin| resolve_binary(bin).map(|p| p.to_string_lossy().into_owned()))
         });
         let target_with_pos = match (line, col) {
             (Some(l), Some(c)) => format!("{}:{l}:{c}", path.display()),
@@ -127,13 +192,15 @@ pub fn open_file_in_editor(
         if let Some(cmd_str) = candidate {
             let mut parts = cmd_str.split_whitespace();
             if let Some(bin) = parts.next() {
+                let resolved_bin = resolve_binary(bin)
+                    .unwrap_or_else(|| std::path::PathBuf::from(bin));
                 let extra: Vec<&str> = parts.collect();
-                let base = std::path::Path::new(bin)
+                let base = resolved_bin
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(bin)
                     .to_ascii_lowercase();
-                let mut cmd = std::process::Command::new(bin);
+                let mut cmd = std::process::Command::new(&resolved_bin);
                 for arg in extra {
                     cmd.arg(arg);
                 }
@@ -172,17 +239,28 @@ pub fn open_file_in_editor(
     });
 }
 
-fn which_exists(bin: &str) -> bool {
+fn resolve_binary(bin: &str) -> Option<std::path::PathBuf> {
+    let direct = std::path::Path::new(bin);
+    if direct.is_absolute() && direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
     let paths = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&paths) {
-        if dir.join(bin).is_file() {
-            return true;
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
-    for common in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        if std::path::Path::new(common).join(bin).is_file() {
-            return true;
+    for common in [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/Applications/Visual Studio Code.app/Contents/Resources/app/bin",
+        "/Applications/Cursor.app/Contents/Resources/app/bin",
+    ] {
+        let candidate = std::path::Path::new(common).join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
-    false
+    None
 }

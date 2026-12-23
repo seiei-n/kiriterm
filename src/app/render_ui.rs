@@ -204,12 +204,24 @@ impl AppView {
                 .child("+"),
         );
 
-        // Draggable unified titlebar spacer.
+        // Draggable unified titlebar spacer. Supports native window dragging
+        // (including macOS edge-drag tiling/auto-maximize via
+        // `performWindowDragWithEvent:`) and double-click to Zoom / Fill.
         bar = bar.child(
             div()
+                .id("titlebar-drag")
                 .flex_1()
+                .min_w(px(48.0))
                 .h_full()
-                .window_control_area(WindowControlArea::Drag),
+                .window_control_area(WindowControlArea::Drag)
+                .on_mouse_down(MouseButton::Left, |event, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count == 2 {
+                        window.titlebar_double_click();
+                    } else if event.click_count == 1 {
+                        window.start_window_move();
+                    }
+                }),
         );
 
         if let crate::updater::UpdateStatus::Available(rel) = &self.update_status {
@@ -679,6 +691,7 @@ impl AppView {
             .flex_col()
             .flex_1()
             .w_full()
+            .min_w_0()
             .min_h_0()
             .child(layout)
             .into_any_element()
@@ -894,6 +907,17 @@ impl AppView {
         } else {
             None
         };
+        let has_split_panes = self
+            .tabs
+            .get(tab_index)
+            .is_some_and(|tab| tab.panes.len() > 1 && !tab.zoomed);
+        let sidebar_width = if self.config.show_sidebar { 220.0 } else { 0.0 };
+        let hovered_link = self
+            .hovered_link
+            .as_ref()
+            .filter(|(id, _)| *id == pane_id)
+            .map(|(_, spans)| spans.clone());
+        let has_hovered_link = hovered_link.is_some();
         let font_size = px(profile.font_size);
         let line_height = profile.line_height;
         let padding = profile.padding;
@@ -957,6 +981,7 @@ impl AppView {
                     );
                     render::paint_terminal(
                         s,
+                        bounds,
                         inner,
                         metrics,
                         &font_family,
@@ -964,6 +989,7 @@ impl AppView {
                         preedit.as_deref(),
                         overlay,
                         hovered_annotation,
+                        hovered_link.as_deref(),
                         background_alpha,
                         inactive_dim,
                         focused,
@@ -973,8 +999,9 @@ impl AppView {
                 });
                 if let Some((client_size, control_tx)) = &tmux_client {
                     let win = window.bounds();
-                    let w = (f32::from(win.size.width) - 2.0 * padding - 2.0).max(1.0);
-                    let h = (f32::from(win.size.height) - 32.0 - 2.0 * padding - 2.0).max(1.0);
+                    let w =
+                        (f32::from(win.size.width) - sidebar_width - 2.0 * padding - 2.0).max(1.0);
+                    let h = (f32::from(win.size.height) - 38.0 - 2.0 * padding - 2.0).max(1.0);
                     let overall_cols = ((w / f32::from(metrics.width)).floor() as usize).max(2);
                     let overall_rows = ((h / f32::from(metrics.height)).floor() as usize).max(1);
                     let mut current = client_size.borrow_mut();
@@ -1005,12 +1032,15 @@ impl AppView {
         div()
             .id(("pane", pane_id))
             .relative()
+            .flex()
+            .flex_col()
             .flex_1()
+            .w_full()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .border_1()
-            .border_color(border_color)
+            .when(has_split_panes, |el| el.border_1().border_color(border_color))
+            .when(has_hovered_link, |el| el.cursor_pointer())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {

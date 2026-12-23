@@ -245,6 +245,18 @@ fn spawn_pty(opts: &SpawnOptions) -> anyhow::Result<PtyParts> {
     cmd.env("LC_TERMINAL_VERSION", "3.5.14");
     cmd.env("TERM_FEATURES", CAPABILITIES);
     cmd.env("ITERM_SESSION_ID", format!("w0t0p0:{:08X}-0000-4000-8000-000000000000", std::process::id()));
+    // GUI apps launched from Finder/Dock/Spotlight inherit no LANG/LC_CTYPE,
+    // which drops shells, tmux, and CLI tools back to 7-bit POSIX C locale and
+    // garbles multi-byte UTF-8 (Japanese). Ensure a UTF-8 locale is always set.
+    let has_utf8_locale = ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|key| {
+        std::env::var(key)
+            .ok()
+            .is_some_and(|v| v.to_ascii_uppercase().contains("UTF-8") || v.to_ascii_uppercase().contains("UTF8"))
+    });
+    if !has_utf8_locale {
+        cmd.env("LANG", "en_US.UTF-8");
+        cmd.env("LC_CTYPE", "UTF-8");
+    }
     for (k, v) in &opts.env {
         cmd.env(k, v);
     }
@@ -1357,40 +1369,161 @@ impl TerminalSession {
         }
     }
 
-    /// Return the hyperlink (OSC 8), plain URL, or existing local `file:line[:col]`
-    /// target under a window-space point.
+    /// Return the hyperlink (OSC 8), plain URL (including soft-wrapped URLs),
+    /// or existing local `file:line[:col]` target under a window-space point.
     pub fn target_at(&self, pos: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<ClickTarget> {
+        self.target_span_at(pos, bounds).map(|(target, _)| target)
+    }
+
+    /// Resolve a clickable target under `pos` together with its visible
+    /// `(screen_row, start_col, end_col)` cell spans for Cmd+Hover underline.
+    pub fn target_span_at(
+        &self,
+        pos: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+    ) -> Option<(ClickTarget, Vec<(usize, usize, usize)>)> {
+        if self.cols == 0 || self.rows == 0 {
+            return None;
+        }
         let (col, row) = self.screen_cell_at(pos, bounds);
-        let line = Line(row as i32 - self.term.display_offset() as i32);
-        if let Some(link) = self.term.cell_hyperlink(line, Column(col)) {
+        let offset = self.term.display_offset() as i32;
+        let rel = row as i32 - offset;
+        let min_rel = -(self.term.history_size() as i32);
+        let max_rel = self.term.screen_lines() as i32 - 1;
+        if rel < min_rel || rel > max_rel {
+            return None;
+        }
+
+        // 1. Explicit OSC 8 hyperlink on the clicked cell (or lead cell of a wide char).
+        let link_col = if matches!(
+            self.term.grid[Line(rel)][Column(col)].wide(),
+            rio_vt::crosswords::square::Wide::Spacer
+        ) && col > 0
+        {
+            col - 1
+        } else {
+            col
+        };
+        if let Some(link) = self.term.cell_hyperlink(Line(rel), Column(link_col)) {
             let uri = link.uri().to_string();
             if !uri.is_empty() {
-                return Some(ClickTarget::Url(uri));
+                let id = self.term.cell_hyperlink_id(Line(rel), Column(link_col));
+                let mut spans = Vec::new();
+                if let Some(target_id) = id {
+                    let row_start = (rel - 4).max(min_rel);
+                    let row_end = (rel + 4).min(max_rel);
+                    for r in row_start..=row_end {
+                        let screen_r = r + offset;
+                        if screen_r < 0 || screen_r >= self.rows as i32 {
+                            continue;
+                        }
+                        let mut c = 0;
+                        while c < self.cols {
+                            if self.term.cell_hyperlink_id(Line(r), Column(c)) == Some(target_id) {
+                                let start_c = c;
+                                while c < self.cols
+                                    && self.term.cell_hyperlink_id(Line(r), Column(c))
+                                        == Some(target_id)
+                                {
+                                    c += 1;
+                                }
+                                spans.push((screen_r as usize, start_c, c));
+                            } else {
+                                c += 1;
+                            }
+                        }
+                    }
+                }
+                return Some((ClickTarget::Url(uri), spans));
             }
         }
-        let rows = self.term.visible_rows();
-        let row_data = rows.get(row)?;
-        let text: String = row_data
-            .inner
-            .iter()
-            .take(self.cols)
-            .map(|sq| match sq.c() {
-                '\0' => ' ',
-                c => c,
-            })
-            .collect();
-        let url_re = regex::Regex::new(r#"(?:https?://|file://|mailto:)[^\s"'<>]+"#).ok()?;
-        for m in url_re.find_iter(&text) {
-            let start = text[..m.start()].chars().count();
-            let end = text[..m.end()].chars().count();
-            if col >= start && col < end {
-                let url = m
-                    .as_str()
-                    .trim_end_matches(|c| matches!(c, ')' | ']' | '}' | ',' | '.' | ';' | ':'));
-                return Some(ClickTarget::Url(url.to_string()));
+
+        // 2. Join contiguous soft-wrapped rows around `rel` so multi-line URLs
+        //    and paths resolve completely whether clicked on line 1 or line 2+.
+        let last_col = Column(self.cols - 1);
+        let mut start_rel = rel;
+        let mut steps = 0;
+        while start_rel > min_rel && steps < 16 {
+            if self.term.grid[Line(start_rel - 1)][last_col].wrapline() {
+                start_rel -= 1;
+                steps += 1;
+            } else {
+                break;
             }
         }
-        parse_file_target_at(&text, col, self.cwd.as_deref())
+        let mut end_rel = rel;
+        steps = 0;
+        while end_rel < max_rel && steps < 16 {
+            if self.term.grid[Line(end_rel)][last_col].wrapline() {
+                end_rel += 1;
+                steps += 1;
+            } else {
+                break;
+            }
+        }
+
+        let mut logical = String::new();
+        let mut cell_map: Vec<(i32, usize, usize)> = Vec::new();
+        let mut clicked_idx: Option<usize> = None;
+
+        for r in start_rel..=end_rel {
+            let row_ref = &self.term.grid[Line(r)];
+            for c in 0..self.cols.min(row_ref.inner.len()) {
+                let sq = row_ref.inner[c];
+                if matches!(
+                    sq.wide(),
+                    rio_vt::crosswords::square::Wide::Spacer
+                        | rio_vt::crosswords::square::Wide::LeadingSpacer
+                ) {
+                    continue;
+                }
+                let width = if matches!(sq.wide(), rio_vt::crosswords::square::Wide::Wide) {
+                    2
+                } else {
+                    1
+                };
+                let idx = cell_map.len();
+                if r == rel && col >= c && col < c + width {
+                    clicked_idx = Some(idx);
+                }
+                logical.push(match sq.c() {
+                    '\0' => ' ',
+                    ch => ch,
+                });
+                cell_map.push((r, c, width));
+            }
+        }
+        let clicked_idx = clicked_idx?;
+
+        let spans_for_range = |start_ch: usize, end_ch: usize| -> Vec<(usize, usize, usize)> {
+            let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+            for &(r, c, w) in cell_map.get(start_ch..end_ch).unwrap_or(&[]) {
+                let screen_r = r + offset;
+                if screen_r < 0 || screen_r >= self.rows as i32 {
+                    continue;
+                }
+                let sr = screen_r as usize;
+                let ec = (c + w).min(self.cols);
+                if let Some(last) = spans.last_mut() {
+                    if last.0 == sr && last.2 == c {
+                        last.2 = ec;
+                        continue;
+                    }
+                }
+                spans.push((sr, c, ec));
+            }
+            spans
+        };
+
+        if let Some((url, start_ch, end_ch)) = find_url_at(&logical, clicked_idx) {
+            return Some((ClickTarget::Url(url), spans_for_range(start_ch, end_ch)));
+        }
+        if let Some((target, start_ch, end_ch)) =
+            parse_file_target_span_at(&logical, clicked_idx, self.cwd.as_deref())
+        {
+            return Some((target, spans_for_range(start_ch, end_ch)));
+        }
+        None
     }
 
     pub fn display_title(&self) -> String {
@@ -1620,25 +1753,85 @@ pub fn git_branch_for_dir(dir: &std::path::Path) -> Option<String> {
 
 /// Detect an existing local file path (with optional `:line[:col]`) under `col`
 /// in a single terminal row.
+/// Find a URL covering `char_idx` inside a logical terminal line.
+/// Stops cleanly at whitespace, quotes, backticks, box-drawing characters, and
+/// Japanese/full-width punctuation, and trims unmatched trailing delimiters.
+pub fn find_url_at(text: &str, char_idx: usize) -> Option<(String, usize, usize)> {
+    let url_re = regex::Regex::new(
+        r#"(?:https?://|file://|mailto:|www\.|localhost:\d+)[^\s"'`<>|\u{2500}-\u{257F}\u{3000}-\u{303F}\u{FF01}-\u{FF60}]+"#,
+    )
+    .ok()?;
+    for m in url_re.find_iter(text) {
+        let raw = m.as_str();
+        let trimmed = trim_url_trailing(raw);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let start = text[..m.start()].chars().count();
+        let end = start + trimmed.chars().count();
+        if char_idx >= start && char_idx < end {
+            let normalized = if trimmed.starts_with("www.") {
+                format!("https://{trimmed}")
+            } else if trimmed.starts_with("localhost:") {
+                format!("http://{trimmed}")
+            } else {
+                trimmed.to_string()
+            };
+            return Some((normalized, start, end));
+        }
+    }
+    None
+}
+
+fn trim_url_trailing(mut s: &str) -> &str {
+    loop {
+        let Some(last) = s.chars().next_back() else {
+            break;
+        };
+        let should_trim = match last {
+            ',' | '.' | ';' | ':' | '!' | '?' => true,
+            ')' => s.matches(')').count() > s.matches('(').count(),
+            ']' => s.matches(']').count() > s.matches('[').count(),
+            '}' => s.matches('}').count() > s.matches('{').count(),
+            _ => false,
+        };
+        if should_trim {
+            s = &s[..s.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+#[cfg(test)]
 pub fn parse_file_target_at(
     row_text: &str,
     col: usize,
     cwd: Option<&std::path::Path>,
 ) -> Option<ClickTarget> {
+    parse_file_target_span_at(row_text, col, cwd).map(|(target, _, _)| target)
+}
+
+fn parse_file_target_span_at(
+    row_text: &str,
+    col: usize,
+    cwd: Option<&std::path::Path>,
+) -> Option<(ClickTarget, usize, usize)> {
     let re = regex::Regex::new(
         r#"(?:~/|\.{1,2}/|/|[A-Za-z0-9_.\-]+/)[A-Za-z0-9_@.\-/]+(?::(\d+)(?::(\d+))?)?"#,
     )
     .ok()?;
     for caps in re.captures_iter(row_text) {
         let m = caps.get(0)?;
-        let start = row_text[..m.start()].chars().count();
-        let end = row_text[..m.end()].chars().count();
-        if col < start || col >= end {
-            continue;
-        }
         let token = m
             .as_str()
             .trim_end_matches(|c| matches!(c, ')' | ']' | '}' | ',' | '.' | ';'));
+        let start = row_text[..m.start()].chars().count();
+        let end = start + token.chars().count();
+        if col < start || col >= end {
+            continue;
+        }
         let (path_str, line, col_num) = match (caps.get(1), caps.get(2)) {
             (Some(l), Some(c)) => {
                 let suffix = format!(":{}:{}", l.as_str(), c.as_str());
@@ -1668,11 +1861,15 @@ pub fn parse_file_target_at(
             continue;
         };
         if resolved.is_file() {
-            return Some(ClickTarget::File {
-                path: resolved,
-                line,
-                col: col_num,
-            });
+            return Some((
+                ClickTarget::File {
+                    path: resolved,
+                    line,
+                    col: col_num,
+                },
+                start,
+                end,
+            ));
         }
     }
     None

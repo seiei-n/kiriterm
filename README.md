@@ -266,7 +266,7 @@ default_directory = "~/src"
 ## Development & Architecture
 
 ```sh
-cargo test   # 70 unit, GPUI E2E, and live tmux integration tests
+cargo test   # 75 unit, GPUI E2E, and live tmux integration tests
 ```
 
 <details>

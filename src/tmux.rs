@@ -112,24 +112,59 @@ fn trim_dcs(mut line: &[u8]) -> &[u8] {
 }
 
 fn parse_line(line: &[u8]) -> Option<TmuxEvent> {
-    let line = trim_dcs(line);
-    if line.first() != Some(&b'%') {
+    // Strip trailing ST (`ESC \`) and leading non-printable framing bytes, but
+    // NEVER run `String::from_utf8_lossy` on `%output` / `%extended-output`:
+    // tmux control mode emits bytes >= 0x80 raw, so a 3-byte Japanese UTF-8
+    // character frequently spans two consecutive `%output` lines. Converting
+    // each line independently with `from_utf8_lossy` would corrupt both halves
+    // into U+FFFD (``).
+    let mut raw = line;
+    while raw.ends_with(b"\x1b\\") {
+        raw = &raw[..raw.len() - 2];
+    }
+    let start = raw
+        .iter()
+        .position(|b| *b >= 0x20 || *b == b'\t')
+        .unwrap_or(raw.len());
+    raw = &raw[start..];
+    if raw.first() != Some(&b'%') {
         return None;
     }
+
+    if let Some(after_cmd) = raw.strip_prefix(b"%output ") {
+        let rest = trim_leading_ascii_spaces(after_cmd);
+        let sep = rest.iter().position(|&b| b == b' ')?;
+        let pane_str = std::str::from_utf8(&rest[..sep]).ok()?;
+        let pane = pane_str.strip_prefix('%')?.parse::<u32>().ok()?;
+        let data = &rest[sep + 1..];
+        return Some(TmuxEvent::Output {
+            pane,
+            data: decode_tmux_data(data),
+        });
+    }
+
+    // tmux 3.2+ `%extended-output %<pane> <age> [flags...] : <data>`
+    if let Some(after_cmd) = raw.strip_prefix(b"%extended-output ") {
+        let rest = trim_leading_ascii_spaces(after_cmd);
+        let sep = rest.iter().position(|&b| b == b' ')?;
+        let pane_str = std::str::from_utf8(&rest[..sep]).ok()?;
+        let pane = pane_str.strip_prefix('%')?.parse::<u32>().ok()?;
+        let tail = &rest[sep + 1..];
+        let colon = tail.windows(3).position(|w| w == b" : ")?;
+        let data = &tail[colon + 3..];
+        return Some(TmuxEvent::Output {
+            pane,
+            data: decode_tmux_data(data),
+        });
+    }
+
+    let line = trim_dcs(raw);
     let text = String::from_utf8_lossy(line);
     let (cmd, rest) = match text.find(' ') {
         Some(i) => (&text[..i], text[i + 1..].trim_start()),
         None => (text.as_ref(), ""),
     };
     match cmd {
-        "%output" => {
-            let (pane_str, data) = rest.split_once(' ')?;
-            let pane = pane_str.strip_prefix('%')?.parse::<u32>().ok()?;
-            Some(TmuxEvent::Output {
-                pane,
-                data: decode_tmux_data(data.as_bytes()),
-            })
-        }
         "%window-add" => Some(TmuxEvent::WindowAdd(parse_window_id(rest)?)),
         "%window-close" => Some(TmuxEvent::WindowClose(parse_window_id(rest)?)),
         "%window-renamed" => {
@@ -172,24 +207,36 @@ fn parse_line(line: &[u8]) -> Option<TmuxEvent> {
     }
 }
 
+fn trim_leading_ascii_spaces(mut s: &[u8]) -> &[u8] {
+    while let Some(&b' ') = s.first() {
+        s = &s[1..];
+    }
+    s
+}
+
 fn parse_window_id(s: &str) -> Option<u32> {
     s.strip_prefix('@')?.parse::<u32>().ok()
 }
 
-/// Decode tmux control-mode escaped output (`\033`, `\015`, ...).
+/// Decode tmux control-mode escaped output (`\033`, `\015`, `\343`, ...).
 pub fn decode_tmux_data(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
-        if input[i] == b'\\' && i + 3 < input.len() {
-            let d = &input[i + 1..i + 4];
-            if d.iter().all(|b| (b'0'..=b'7').contains(b)) {
-                let value = (d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0');
-                out.push(value);
-                i += 4;
-                continue;
+        if input[i] == b'\\' {
+            if i + 3 < input.len() {
+                let d = &input[i + 1..i + 4];
+                if d.iter().all(|b| (b'0'..=b'7').contains(b)) {
+                    let value =
+                        (d[0] - b'0') as u16 * 64 + (d[1] - b'0') as u16 * 8 + (d[2] - b'0') as u16;
+                    if value <= 255 {
+                        out.push(value as u8);
+                        i += 4;
+                        continue;
+                    }
+                }
             }
-            if input[i + 1] == b'\\' {
+            if i + 1 < input.len() && input[i + 1] == b'\\' {
                 out.push(b'\\');
                 i += 2;
                 continue;
@@ -478,5 +525,36 @@ mod tests {
         let mut panes = Vec::new();
         nested.panes(&mut panes);
         assert_eq!(panes, vec![(0, 39, 24), (1, 40, 12), (2, 40, 11)]);
+    }
+
+    #[test]
+    fn preserves_raw_utf8_split_across_output_lines() {
+        // '日' = E6 97 A5, '本' = E6 9C AC, '語' = E8 AA 9E.
+        // Split right inside '本' across two %output lines (as tmux -CC does
+        // when streaming Claude Code output) and also test %extended-output.
+        let jp = "日本語テスト".as_bytes();
+        let split = 4; // inside '本' (after E6)
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"%output %0 ");
+        stream.extend_from_slice(&jp[..split]);
+        stream.extend_from_slice(b"\r\n%output %0 ");
+        stream.extend_from_slice(&jp[split..]);
+        stream.extend_from_slice(b"\r\n%extended-output %0 12 : ");
+        stream.extend_from_slice(b"\\343\\201\\202"); // octal-escaped 'あ'
+        stream.extend_from_slice(b"\r\n");
+
+        let mut parser = TmuxParser::new();
+        let events = parser.feed(&stream);
+        let mut combined = Vec::new();
+        for ev in events {
+            if let TmuxEvent::Output { pane, data } = ev {
+                assert_eq!(pane, 0);
+                combined.extend_from_slice(&data);
+            }
+        }
+        assert_eq!(
+            std::str::from_utf8(&combined).expect("reconstructed UTF-8 must be valid"),
+            "日本語テストあ"
+        );
     }
 }
